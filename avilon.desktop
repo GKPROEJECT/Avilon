@@ -2,8 +2,9 @@
 Type=Application
 Name=Avilon
 Comment=Organize your games, maps, guides, and resources
-Exec=avilon
+Exec=avilon %u
 TryExec=avilon
 Icon=avilon
 Terminal=false
 Categories=Game;
+MimeType=x-scheme-handler/avilon;

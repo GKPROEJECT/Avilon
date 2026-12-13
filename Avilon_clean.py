@@ -1,5 +1,6 @@
 ﻿# -*- coding: utf-8 -*-
 import tkinter as tk
+import _tkinter
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import json
 import os
@@ -20,15 +21,45 @@ import hashlib
 import tempfile
 import urllib.request
 import queue
+import atexit
+import gc
+
+from avilon_cloud import CloudService, PERIODIC_SYNC_SECONDS, cloud_text, ensure_game_ids, valid_account_id
+from avilon_auth import AuthWindow
+from avilon_profile import (ProfileView, Tooltip, TypedConfirmDialog, initials as profile_initials,
+                            profile_avatar_images)
+import avilon_link
 
 
 # Configuración del actualizador Linux
-APP_VERSION = "3.5"
+# Versión real de la aplicación: la usan el actualizador, el splash y «Acerca de».
+APP_VERSION = "4.2"
 
 UPDATE_SERVER = "https://desktop-7btaoqb.tail65f39c.ts.net"
 UPDATE_CHECK_URL = (
     f"{UPDATE_SERVER}/programs/avilon/releases/latest/linux"
 )
+
+
+VERSION_PATTERN = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+
+
+def parse_version(version):
+    """Convertir «4.2» en (4, 2).  Los ceros finales no cuentan: 4.2 == 4.2.0."""
+    version = str(version).strip()
+    if not VERSION_PATTERN.fullmatch(version):
+        raise ValueError(f"Versión no válida: {version!r}")
+    parts = [int(part) for part in version.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def is_newer_version(candidate, current=None):
+    """¿Es ``candidate`` posterior a ``current`` (por defecto, APP_VERSION)?
+
+    Una versión igual o anterior nunca es una actualización."""
+    return parse_version(candidate) > parse_version(APP_VERSION if current is None else current)
 
 
 def check_for_updates():
@@ -47,14 +78,11 @@ def check_for_updates():
             return None
 
         latest_version = str(release.get("version", ""))
-        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", latest_version):
+        if not VERSION_PATTERN.fullmatch(latest_version):
             raise ValueError("El servidor devolvió una versión no válida.")
 
-        current_parts = tuple(int(x) for x in APP_VERSION.split("."))
-        latest_parts = tuple(int(x) for x in latest_version.split("."))
-
-        if latest_parts <= current_parts:
-            return None
+        if not is_newer_version(latest_version):
+            return None  # igual o anterior a la instalada: no es una actualización
 
         return {
             "version": latest_version,
@@ -1156,9 +1184,14 @@ class SplashScreen:
         self.splash.mainloop()
 
 class AvalonGameManager:
-    def __init__(self, root, available_update=None):
+    def __init__(self, root, available_update=None, cloud=None, on_logout=None):
         self.root = root
         self.available_update = available_update
+        self.cloud = cloud
+        # Al cerrar sesión: si se indica, se cierra la ventana principal y el
+        # arranque vuelve a mostrar la ventana de cuenta (ver run_account_session).
+        self.on_logout = on_logout
+        self.cloud_ready = False
         self.update_window = None
         center_window_on_primary_monitor(self.root, 1200, 800)
         self.root.configure(bg="#2f3136")
@@ -1174,11 +1207,16 @@ class AvalonGameManager:
             print(f"No se pudo cargar el icono: {e}")
             self.icon_path = None
         
-        # Archivo para almacenar los juegos
-        self.games_file = os.path.join(self.base_dir, "avilon_games.json")
-        
-        # Crear directorio de imágenes si no existe
-        self.images_dir = os.path.join(self.base_dir, "game_images")
+        # Biblioteca local: cada cuenta tiene la suya (accounts/<uid>/) y la de
+        # "sin cuenta" sigue en la raíz de los datos.  Nunca se mezclan solas.
+        if self.cloud is None:
+            self.cloud = CloudService(self.base_dir)
+        try:
+            self.cloud.prepare_libraries()
+        except OSError as error:
+            print(f"No se pudo preparar la biblioteca por cuentas: {error}")
+        self.library_user = self._session_account()
+        self.games_file, self.images_dir = self.cloud.library_paths(self.library_user)
         os.makedirs(self.images_dir, exist_ok=True)
         self.games = self.load_games()
         
@@ -1250,7 +1288,581 @@ class AvalonGameManager:
         self.start_theme_animations()
         if not self.tutorial_completed:
             self.root.after(350, self.show_first_run_tutorial)
-    
+
+        # Cuenta de Avilon y sincronización en la nube
+        self.setup_cloud_sync()
+
+    # ------------------------------------------------------------------
+    # Cuenta de Avilon y sincronización en la nube
+    # ------------------------------------------------------------------
+    def ct(self, key):
+        """Texto traducido de la interfaz de cuenta."""
+        return cloud_text(getattr(self, 'current_language', 'es'), key)
+
+    def _session_account(self):
+        """Cuenta cuya biblioteca corresponde a la sesión actual (None = sin cuenta)."""
+        cloud = self.cloud
+        if cloud is not None and cloud.logged_in and valid_account_id(cloud.user_id):
+            return cloud.user_id.lower()
+        return None
+
+    def switch_library(self, user_id):
+        """Mostrar la biblioteca local de otra cuenta (o la de sin cuenta).
+
+        La biblioteca anterior ya está guardada en su propio fichero: no se
+        copia, no se sube y no se borra nada al cambiar.
+        """
+        user_id = user_id.lower() if valid_account_id(user_id) else None
+        if user_id == getattr(self, 'library_user', None):
+            return False
+        self.cloud_ready = False
+        self._cloud_pulls().clear()   # las descargas de la cuenta anterior ya no cuentan
+        self.library_user = user_id
+        self.games_file, self.images_dir = self.cloud.library_paths(user_id)
+        os.makedirs(self.images_dir, exist_ok=True)
+        self.games = self.load_games()
+        changed = ensure_game_ids(self.games)
+        if changed:
+            self.save_games(sync=False)
+        # Las imágenes que aún estén fuera de la carpeta de esta biblioteca (por
+        # ejemplo, tras la migración) se COPIAN a ella; las originales no se tocan.
+        self.migrate_existing_games()
+        self.refresh_games_display()
+        return True
+
+    def setup_cloud_sync(self):
+        """Preparar la sincronización y, si hay sesión, descargar la biblioteca de la nube."""
+        if self.cloud is None:
+            self.cloud = CloudService(self.base_dir)
+        self.cloud_ready = False
+        if ensure_game_ids(self.games):
+            self.save_games(sync=False)
+        self._poll_cloud_events()
+        self.update_account_chip()
+        if self.cloud.logged_in:
+            self.root.after(400, self.start_cloud_pull)
+        self.start_periodic_sync()
+
+    # -- Sincronización periódica -------------------------------------------------
+    PERIODIC_SYNC_MS = int(PERIODIC_SYNC_SECONDS * 1000)
+
+    def _cloud_pulls(self):
+        """Descargas en curso: {número de tarea: cuenta}.  Mientras haya alguna de
+        la cuenta abierta no se sube nada (la subida se hace al terminar)."""
+        pulls = self.__dict__.get('_pending_pulls')
+        if pulls is None:
+            pulls = self.__dict__['_pending_pulls'] = {}
+        return pulls
+
+    def _pull_in_progress(self):
+        account = self._session_account()
+        pulls = self._cloud_pulls()
+        for ticket in [t for t, owner in pulls.items() if owner != account]:
+            pulls.pop(ticket)   # de una sesión anterior: nunca bloquean a esta
+        return bool(pulls)
+
+    def _track_pull(self, ticket):
+        if ticket is not None and self.cloud is not None:
+            self._cloud_pulls()[ticket] = self._session_account()
+
+    def start_periodic_sync(self):
+        """Programar la sincronización automática (una sola vez por ventana)."""
+        if getattr(self, '_periodic_sync_job', None) is not None or getattr(self, '_closing', False):
+            return
+        try:
+            self._periodic_sync_job = self.root.after(self.PERIODIC_SYNC_MS, self._periodic_sync_tick)
+        except (tk.TclError, AttributeError):
+            self._periodic_sync_job = None
+
+    def stop_periodic_sync(self):
+        job, self._periodic_sync_job = getattr(self, '_periodic_sync_job', None), None
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except (tk.TclError, AttributeError, ValueError):
+                pass
+
+    def _periodic_sync_tick(self):
+        self._periodic_sync_job = None
+        if getattr(self, '_closing', False):
+            return
+        try:
+            self.periodic_sync()
+        except Exception as error:  # noqa: BLE001 - el temporizador debe seguir
+            print(f"Error en la sincronización periódica: {error}")
+        self.start_periodic_sync()
+
+    def periodic_sync(self):
+        """Una vuelta de la sincronización automática.  Devuelve True si se ha programado.
+
+        Sube lo pendiente (sin peticiones si no hay cambios) y comprueba si la
+        nube ha cambiado; solo entonces descarga y fusiona, igual que al abrir
+        AVILON.  No hace nada sin sesión, con otra biblioteca abierta, mientras
+        otra sincronización está en curso o si Supabase ha pedido esperar.
+        """
+        cloud = self.cloud
+        if getattr(self, '_closing', False) or not (cloud and cloud.logged_in):
+            return False
+        if not getattr(self, 'cloud_ready', False):
+            return False   # descarga inicial o «Sincronizar ahora» aún sin terminar
+        if getattr(self, 'library_user', None) != self._session_account():
+            return False
+        if self._pull_in_progress() or cloud.busy or cloud.throttled:
+            return False
+        self.push_to_cloud(quiet=True)
+        self._track_pull(cloud.request_pull(self.images_dir, only_if_changed=True, quiet=True))
+        return True
+
+    def _poll_cloud_events(self):
+        try:
+            self.cloud.process_events(self._handle_cloud_event)
+        except Exception as error:
+            print(f"Error procesando eventos de la nube: {error}")
+        try:
+            self.root.after(150, self._poll_cloud_events)
+        except tk.TclError:
+            pass
+
+    def _handle_cloud_event(self, event):
+        kind = event[0]
+        if kind == 'status':
+            self.update_account_chip()
+            self._check_held_deletions()
+        elif kind == 'pulled':
+            try:
+                self._apply_cloud_pull(*event[1:])
+            except Exception:
+                # No se fusionó: la próxima comprobación descargará todo otra vez.
+                self.cloud.invalidate_remote_marks()
+                raise
+        elif kind == 'pull_finished':
+            self._on_pull_finished(*event[1:])
+        elif kind == 'auth_expired':
+            self._on_cloud_session_expired()
+        elif kind == 'account_missing':
+            self._on_cloud_account_missing()
+        elif kind == 'retry' and self.cloud.logged_in:
+            if self.cloud_ready and not getattr(self.cloud, 'pull_pending', False):
+                self.push_to_cloud()
+            else:
+                self.start_cloud_pull()
+
+    def start_cloud_pull(self, retry_failed=False):
+        """Descargar la biblioteca de la nube y fusionarla con la local."""
+        if not (self.cloud and self.cloud.logged_in):
+            return
+        self.cloud_ready = False
+        self._track_pull(self.cloud.request_pull(self.images_dir, retry_failed=retry_failed))
+        self.update_account_chip()
+
+    def _on_pull_finished(self, user_id, ticket, outcome):
+        pulls = self._cloud_pulls()
+        if pulls.pop(ticket, None) is None:
+            return   # de otra sesión o ya descartada
+        if self._pull_in_progress() or not (self.cloud and self.cloud.logged_in):
+            return
+        if user_id != self.cloud.user_id or outcome == 'failed':
+            return   # tras un fallo sube el reintento programado o el siguiente ciclo
+        # Subir lo que se haya cambiado mientras se descargaba.
+        self.push_to_cloud(quiet=outcome != 'applied')
+
+    def _apply_cloud_pull(self, user_id, rows, files, settings):
+        if user_id != self.cloud.user_id:
+            return
+        # Los datos de una cuenta solo se fusionan con la biblioteca local de esa
+        # misma cuenta.  Si la que está abierta es otra, se cambia antes.
+        if not valid_account_id(user_id):
+            return
+        if self.library_user != user_id.lower():
+            self.switch_library(user_id)
+
+        before = json.dumps(self.games, sort_keys=True, default=str)
+        merged = self.cloud.merge(self.games, rows, files, user_id=user_id)
+        ensure_game_ids(merged)
+        if not merged and not rows:
+            merged = self._offer_guest_copy(user_id) or merged
+        after = json.dumps(merged, sort_keys=True, default=str)
+        self.games = merged
+        if before != after:
+            self.save_games(sync=False)
+            self.refresh_games_display()
+            self.cleanup_unused_images()
+
+        new_settings = self.cloud.merge_settings(self.get_cloud_settings(), settings)
+        if new_settings:
+            self.apply_cloud_settings(new_settings)
+
+        self.cloud_ready = True
+        self.push_to_cloud()
+        self.update_account_chip()
+
+    def get_cloud_settings(self):
+        return {
+            'language': self.current_language,
+            'theme': self.current_theme,
+            'keybinds': dict(getattr(self, 'keybinds', {}) or {}),
+        }
+
+    def apply_cloud_settings(self, settings):
+        """Aplicar idioma, tema y atajos guardados en la cuenta."""
+        changed = False
+        language = settings.get('language')
+        if language in self.translations and language != self.current_language:
+            self.current_language = language
+            changed = True
+        theme = settings.get('theme')
+        if theme in self.themes and theme != self.current_theme:
+            self.stop_theme_animations()
+            self.current_theme = theme
+            self.colors = self.themes[theme]
+            self.start_theme_animations()
+            changed = True
+        keybinds = settings.get('keybinds')
+        if isinstance(keybinds, dict) and keybinds:
+            merged_keybinds = {**self.default_keybinds, **keybinds}
+            if merged_keybinds != self.keybinds:
+                self.keybinds = merged_keybinds
+                self.setup_keyboard_shortcuts()
+                changed = True
+        if changed:
+            self.save_config(sync=False)
+            self.refresh_interface()
+
+    def _offer_guest_copy(self, user_id):
+        """Cuenta vacía: ofrecer COPIAR la biblioteca sin cuenta (una vez por cuenta).
+
+        La biblioteca sin cuenta no cambia.  Las copias reciben identificadores
+        nuevos y sus imágenes se copian a la carpeta de la cuenta.
+        """
+        offered = self.cloud.prefs.setdefault('guest_copy_offered', [])
+        if user_id in offered:
+            return []
+        guest_file, _ = self.cloud.library_paths(None)
+        try:
+            with open(guest_file, 'r', encoding='utf-8') as handle:
+                guest_games = json.load(handle)
+        except (OSError, ValueError):
+            return []
+        if not isinstance(guest_games, list) or not guest_games:
+            return []
+        offered.append(user_id)
+        self.cloud._save_prefs()
+        question = self.ct('copy_guest_prompt').replace('{n}', str(len(guest_games)))
+        if not messagebox.askyesno('AVILON', question, parent=self.root):
+            return []
+        copies = []
+        for game in json.loads(json.dumps(guest_games)):   # copia independiente
+            if isinstance(game, dict):
+                game.pop('id', None)
+                copies.append(game)
+        ensure_game_ids(copies)
+        self.games = copies
+        self.migrate_existing_games()   # copia las imágenes a la carpeta de la cuenta
+        return self.games
+
+    def push_to_cloud(self, quiet=False):
+        """Subir los cambios locales (se ejecuta en segundo plano)."""
+        if not (self.cloud and self.cloud.logged_in and getattr(self, 'cloud_ready', False)):
+            return
+        # Solo se sube la biblioteca de la cuenta con la sesión abierta.
+        if getattr(self, 'library_user', None) != self._session_account():
+            return
+        # Con una descarga en curso, subir ahora podría hacer que se fusionaran
+        # después datos de la nube anteriores a esta subida: se sube al terminar.
+        if self._pull_in_progress():
+            return
+        self.cloud.request_push(self.games, self.get_cloud_settings(), quiet=quiet)
+
+    def show_login_window(self):
+        if not self.cloud.configured:
+            messagebox.showwarning('AVILON', self.ct('err_not_configured'), parent=self.root)
+            return None
+        self.auth_window = AuthWindow(
+            self.root,
+            self.cloud,
+            language=self.current_language,
+            logo_path=resource_path('logo.png'),
+            on_success=self._on_login_success,
+            modal=True,
+            icon_setter=set_window_icon,
+        )
+        return self.auth_window
+
+    def open_recovery_link(self, url):
+        """Enlace avilon://auth/recovery recibido con la biblioteca abierta."""
+        try:
+            self.root.deiconify()
+            self.root.lift()
+        except tk.TclError:
+            pass
+        if not self.cloud or not self.cloud.configured:
+            messagebox.showwarning('AVILON', self.ct('err_not_configured'), parent=self.root)
+            return
+        if self.cloud.logged_in:
+            # No se cambia la sesión de este equipo por un enlace: hay que cerrarla antes.
+            messagebox.showinfo(
+                'AVILON',
+                self.ct('recovery_link_logged_in').replace('{email}', self.cloud.email or self.cloud.display_name),
+                parent=self.root,
+            )
+            return
+        window = self.show_login_window()
+        if window is not None:
+            window.open_recovery_link(url)
+
+    def _on_login_success(self):
+        self.switch_library(self._session_account())
+        self.update_account_chip()
+        self.start_cloud_pull()
+
+    def sync_now(self):
+        if self.cloud and self.cloud.logged_in:
+            self.start_cloud_pull(retry_failed=True)
+
+    def _check_held_deletions(self):
+        """Borrados masivos retenidos por seguridad: preguntar UNA vez si se borran
+        también de la nube (lo que antes se confirmaba con «Sincronizar ahora»).
+        Si el usuario dice que no, siguen retenidos y no se vuelve a preguntar
+        por los mismos juegos."""
+        cloud = self.cloud
+        if cloud is None or not cloud.logged_in or getattr(self, '_closing', False) \
+                or getattr(self, '_account_deletion', None):
+            return
+        held = sorted(str(issue.get('game') or '') for issue in (getattr(cloud, 'issues', None) or [])
+                      if issue.get('reason') == 'mass_delete')
+        if not held:
+            return
+        signature = (cloud.user_id, tuple(held))
+        if signature == getattr(self, '_held_deletions_asked', None):
+            return
+        self._held_deletions_asked = signature
+
+        def ask():
+            if getattr(self, '_closing', False) or not (self.cloud and self.cloud.user_id == signature[0]):
+                return
+            message = self.ct('mass_delete_confirm').replace('{n}', str(len(held)))
+            if messagebox.askyesno(self.ct('mass_delete_title'), message, icon='warning', parent=self.root):
+                self.sync_now()
+
+        try:
+            self.root.after(0, ask)
+        except tk.TclError:
+            pass
+
+    # -- Eliminación de la cuenta -------------------------------------------------
+    def _confirm_account_deletion(self, email):
+        """Doble confirmación explícita.  Devuelve True solo si se confirman ambas."""
+        message = self.ct('delete_account_confirm').replace('{email}', email or '')
+        if not messagebox.askyesno(self.ct('delete_account_confirm_title'), message, icon='warning',
+                                   default='no', parent=self.root):
+            return False
+        dialog = TypedConfirmDialog(
+            self.root, self.colors, getattr(self.profile_view, 'font', 'TkDefaultFont')
+            if getattr(self, 'profile_view', None) else 'TkDefaultFont',
+            self.ct('delete_account_type_title'), self.ct('delete_account_type'), email,
+            self.ct('delete_account_type_button'), self.ct('delete_account_cancel'))
+        self.apply_window_icon(dialog.window)
+        return dialog.show()
+
+    def delete_account(self):
+        """«Eliminar cuenta» (perfil): elimina la cuenta en Supabase y, SOLO cuando
+        el servidor lo confirma, borra los datos locales de esa cuenta."""
+        cloud = self.cloud
+        if not (cloud and cloud.logged_in) or getattr(self, '_account_deletion', None):
+            return
+        user_id, email = cloud.user_id.lower(), cloud.email
+        if not self._confirm_account_deletion(email):
+            return   # cancelado: no se ha tocado nada
+        if not (self.cloud and self.cloud.logged_in and self.cloud.user_id.lower() == user_id):
+            return   # la sesión cambió mientras se confirmaba
+        self._account_deletion = user_id
+        self.stop_periodic_sync()   # se reanuda si la eliminación falla
+        try:
+            self.root.configure(cursor='watch')
+        except tk.TclError:
+            pass
+        self._refresh_profile_view()
+        try:
+            cloud.delete_account(lambda result, error: self._on_account_deleted(user_id, result, error))
+        except Exception as error:  # noqa: BLE001 - se informa al usuario
+            self._on_account_deleted(user_id, None, error)
+
+    def _deletion_reason(self, error):
+        code = getattr(error, 'code', '')
+        if getattr(error, 'data_removed', False):
+            return self.ct('delete_reason_partial')
+        if code == 'function_missing':
+            return self.ct('delete_reason_function_missing')
+        if code == 'network':
+            return self.ct('delete_reason_network')
+        if code in ('auth_expired', 'invalid_token', 'no_token'):
+            return self.ct('delete_reason_auth_expired')
+        return self.ct('delete_reason_other')
+
+    def _on_account_deleted(self, user_id, result, error):
+        self._account_deletion = None
+        try:
+            self.root.configure(cursor='')
+        except tk.TclError:
+            pass
+        if error is not None:
+            # Nada local se borra: la biblioteca de la cuenta sigue intacta.
+            print(f"No se pudo eliminar la cuenta: {getattr(error, 'code', '')} {error}")
+            if not getattr(self, '_closing', False):
+                self.start_periodic_sync()   # no hace nada si la cuenta queda bloqueada
+                self._refresh_profile_view()
+                message = self.ct('delete_account_failed').replace('{reason}', self._deletion_reason(error))
+                messagebox.showerror(self.ct('delete_account_failed_title'), message, parent=self.root)
+            return
+        self._finish_account_deletion(user_id)
+
+    def _finish_account_deletion(self, user_id):
+        """La cuenta ya no existe en Supabase: limpiar lo local de ESA cuenta y volver
+        a la ventana de acceso (o a la biblioteca sin cuenta)."""
+        self.stop_periodic_sync()
+        self.cloud_ready = False
+        self._cloud_pulls().clear()
+        # Ventanas secundarias (juego abierto, configuración...) de esa cuenta.
+        for window in list(self.root.winfo_children()):
+            if isinstance(window, tk.Toplevel):
+                try:
+                    window.destroy()
+                except tk.TclError:
+                    pass
+        # Primero se deja de usar su biblioteca (nada vuelve a escribir en su carpeta).
+        if getattr(self, 'library_user', None) == user_id:
+            self.switch_library(None)
+        try:
+            removed = self.cloud.finish_account_deletion(user_id)
+            print(f"Cuenta eliminada; datos locales borrados: {len(removed)}")
+        except Exception as error:  # noqa: BLE001 - la cuenta remota ya no existe
+            print(f"No se pudieron borrar todos los datos locales de la cuenta: {error}")
+        self._profile_fetched_for = None
+        messagebox.showinfo('AVILON', self.ct('delete_account_done'), parent=self.root)
+        on_logout = getattr(self, 'on_logout', None)
+        if on_logout is not None:
+            self._close_for_logout()
+            on_logout()   # vuelve a la ventana de autenticación
+            return
+        self.update_account_chip()
+        self.show_library_view()
+        self.start_periodic_sync()
+        self.show_login_window()
+
+    def show_sync_issues(self):
+        """Listar lo que no se ha podido subir y el motivo."""
+        issues = list(getattr(self.cloud, 'issues', []) or [])
+        if not issues:
+            return
+        lines = []
+        for issue in issues:
+            kind = self.ct(f"issue_{issue.get('kind', 'row')}")
+            if issue.get('kind') in ('cover', 'map'):
+                kind = f"{kind} ({self.ct('issue_' + issue.get('direction', 'upload'))})"
+            reason = self.ct(f"reason_{issue.get('reason', 'rejected')}")
+            game = issue.get('game')
+            label = f"{game} — {kind}" if game else kind
+            detail = issue.get('detail')
+            if issue.get('reason') in ('too_large', 'rejected') and detail:
+                # Rechazo sin motivo conocido: mostrar lo que ha dicho el servidor.
+                reason = f"{reason} ({detail[:200]})"
+            lines.append(f"• {label}: {reason}")
+        message = "\n\n".join([self.ct('issues_intro'), "\n".join(lines), self.ct('issues_footer')])
+        messagebox.showwarning(self.ct('issues_title'), message, parent=self.root)
+
+    def logout_cloud(self):
+        if not (self.cloud and self.cloud.logged_in):
+            return
+        if not messagebox.askyesno(self.ct('menu_logout'), self.ct('logout_confirm'), parent=self.root):
+            return
+        on_logout = getattr(self, 'on_logout', None)
+        if on_logout is not None:
+            # Dar tiempo a que lleguen a la nube los últimos cambios de esta cuenta
+            # (su biblioteca local queda guardada igualmente en su carpeta).
+            try:
+                self.root.configure(cursor='watch')
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+            self._wait_cloud_before_exit(self.CLOUD_LOGOUT_TIMEOUT)
+        self.cloud_ready = False
+        self._cloud_pulls().clear()
+        self.cloud.sign_out()
+        if on_logout is None:
+            self.switch_library(None)   # la biblioteca de la cuenta queda guardada en su carpeta
+            self.update_account_chip()
+            return
+        self._close_for_logout()
+        on_logout()
+
+    def _close_for_logout(self):
+        """Cerrar la ventana principal y todas sus ventanas secundarias."""
+        self._closing = True
+        self.stop_periodic_sync()
+        try:
+            self.stop_theme_animations()
+        except Exception as error:  # noqa: BLE001 - el cierre debe completarse
+            print(f"No se pudieron detener las animaciones: {error}")
+        try:
+            self.root.quit()
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def _on_cloud_account_missing(self):
+        """La cuenta de la sesión ya no existe en Supabase: cerrar sesión sin borrar nada.
+
+        Sus juegos quedan en su biblioteca local (accounts/<uid>/) y nunca se
+        pasan a otra cuenta.
+        """
+        self.cloud_ready = False
+        self.cloud.sign_out()
+        self.switch_library(None)
+        self.update_account_chip()
+        messagebox.showwarning('AVILON', self.ct('account_missing'), parent=self.root)
+        self.show_login_window()
+
+    def _on_cloud_session_expired(self):
+        self.cloud_ready = False
+        self.cloud.sign_out()
+        self.switch_library(None)
+        self.update_account_chip()
+        messagebox.showwarning('AVILON', self.ct('session_expired'), parent=self.root)
+        self.show_login_window()
+
+    def _cloud_status(self):
+        """(texto, color) del estado actual de la cuenta."""
+        if not (self.cloud and self.cloud.logged_in):
+            return self.ct('status_local'), self.colors.get('text_muted', '#8a8a8a')
+        status = self.cloud.status
+        if not self.cloud_ready and status not in ('error', 'expired'):
+            status = 'syncing'
+        palette = {
+            'synced': self.colors.get('success', '#3ba55d'),
+            'syncing': self.colors.get('accent', '#5865f2'),
+            'error': self.colors.get('warning', '#faa61a'),
+            'expired': self.colors.get('danger', '#ed4245'),
+            'partial': self.colors.get('warning', '#faa61a'),
+            'local': self.colors.get('success', '#3ba55d'),
+        }
+        key = {'local': 'status_synced'}.get(status, f'status_{status}')
+        text = self.ct(key).replace('{n}', str(len(getattr(self.cloud, 'issues', []) or [])))
+        return text, palette.get(status, palette['synced'])
+
+    def update_account_chip(self):
+        """La cuenta o su estado han cambiado: actualizar el avatar de la barra
+        lateral y «Mi perfil» si está abierto.  (Ya no hay indicador encima de
+        la biblioteca; el nombre se conserva porque lo llama todo el sistema de
+        cuentas y sincronización.)"""
+        cloud = self.cloud
+        current = cloud.user_id if cloud is not None and cloud.logged_in else None
+        if getattr(self, '_profile_fetched_for', None) not in (None, current):
+            self._profile_fetched_for = None   # otra cuenta: volver a consultar sus datos
+        self._draw_profile_button()
+        if getattr(self, 'active_view', 'library') == 'profile':
+            self._refresh_profile_view()
+            self._request_profile_data()
+
     def apply_window_icon(self, window):
         """Aplicar el icono a cualquier ventana"""
         set_window_icon(window)
@@ -1658,7 +2270,7 @@ class AvalonGameManager:
                 # Splash Screen
                 'splash_tagline': 'BIBLIOTECA DE JUEGOS  •  MAPAS  •  GUÍAS',
                 'splash_subtitle': 'Gestor de Biblioteca de Mapas',
-                'splash_version': 'versión 3.5',
+                'splash_version': f'versión {APP_VERSION}',
                 'splash_initializing': 'Iniciando...',
                 'splash_init_components': '🔧 Inicializando componentes...',
                 'splash_loading_config': '⚙️ Cargando configuración...',
@@ -1932,7 +2544,7 @@ class AvalonGameManager:
                 # Splash Screen
                 'splash_tagline': 'GAME LIBRARY  •  MAPS  •  GUIDES',
                 'splash_subtitle': 'Map Library Manager',
-                'splash_version': 'version 3.5',
+                'splash_version': f'version {APP_VERSION}',
                 'splash_initializing': 'Starting up...',
                 'splash_init_components': '🔧 Initializing components...',
                 'splash_loading_config': '⚙️ Loading configuration...',
@@ -2208,7 +2820,7 @@ class AvalonGameManager:
                 # Splash Screen
                 'splash_tagline': 'BIBLIOTHÈQUE DE JEUX  •  CARTES  •  GUIDES',
                 'splash_subtitle': 'Gestionnaire de Bibliothèque de Cartes',
-                'splash_version': 'version 3.5',
+                'splash_version': f'version {APP_VERSION}',
                 'splash_initializing': 'Démarrage...',
                 'splash_init_components': '🔧 Initialisation des composants...',
                 'splash_loading_config': '⚙️ Chargement de la configuration...',
@@ -2484,7 +3096,7 @@ class AvalonGameManager:
                 # Splash Screen
                 'splash_tagline': 'SPIELEBIBLIOTHEK  •  KARTEN  •  GUIDES',
                 'splash_subtitle': 'Kartenbibliotheks-Manager',
-                'splash_version': 'Version 3.5',
+                'splash_version': f'Version {APP_VERSION}',
                 'splash_initializing': 'Starten...',
                 'splash_init_components': '🔧 Komponenten werden initialisiert...',
                 'splash_loading_config': '⚙️ Konfiguration wird geladen...',
@@ -2759,7 +3371,7 @@ class AvalonGameManager:
                 # Splash Screen
                 'splash_tagline': 'LIBRERIA GIOCHI  •  MAPPE  •  GUIDE',
                 'splash_subtitle': 'Gestione Biblioteca Mappe',
-                'splash_version': 'versione 3.5',
+                'splash_version': f'versione {APP_VERSION}',
                 'splash_initializing': 'Avvio...',
                 'splash_init_components': '🔧 Inizializzazione componenti...',
                 'splash_loading_config': '⚙️ Caricamento configurazione...',
@@ -3034,7 +3646,7 @@ class AvalonGameManager:
                 # Splash Screen
                 'splash_tagline': 'BIBLIOTECA DE JOGOS  •  MAPAS  •  GUIAS',
                 'splash_subtitle': 'Gerenciador de Biblioteca de Mapas',
-                'splash_version': 'versão 3.5',
+                'splash_version': f'versão {APP_VERSION}',
                 'splash_initializing': 'Iniciando...',
                 'splash_init_components': '🔧 Inicializando componentes...',
                 'splash_loading_config': '⚙️ Carregando configuração...',
@@ -3309,7 +3921,7 @@ class AvalonGameManager:
                 # Splash Screen
                 'splash_tagline': 'GAMEBIBLIOTHEEK  •  KAARTEN  •  GIDSEN',
                 'splash_subtitle': 'Kaartbibliotheker',
-                'splash_version': 'versie 3.5',
+                'splash_version': f'versie {APP_VERSION}',
                 'splash_initializing': 'Starten...',
                 'splash_init_components': '🔧 Componenten initialiseren...',
                 'splash_loading_config': '⚙️ Configuratie laden...',
@@ -3584,7 +4196,7 @@ class AvalonGameManager:
                 # Splash Screen
                 'splash_tagline': 'БИБЛИОТЕКА ИГР  •  КАРТЫ  •  РУКОВОДСТВА',
                 'splash_subtitle': 'Менеджер библиотеки карт',
-                'splash_version': 'версия 3.5',
+                'splash_version': f'версия {APP_VERSION}',
                 'splash_initializing': 'Запуск...',
                 'splash_init_components': '🔧 Инициализация компонентов...',
                 'splash_loading_config': '⚙️ Загрузка конфигурации...',
@@ -3859,7 +4471,7 @@ class AvalonGameManager:
                 # Splash Screen
                 'splash_tagline': 'ゲームライブラリ  •  マップ  •  ガイド',
                 'splash_subtitle': 'マップライブラリマネージャー',
-                'splash_version': 'バージョン 3.5',
+                'splash_version': f'バージョン {APP_VERSION}',
                 'splash_initializing': '起動中...',
                 'splash_init_components': '🔧 コンポーネントの初期化...',
                 'splash_loading_config': '⚙️ 設定の読み込み...',
@@ -4134,7 +4746,7 @@ class AvalonGameManager:
                 # Splash Screen
                 'splash_tagline': '游戏库  •  地图  •  指南',
                 'splash_subtitle': '地图库管理器',
-                'splash_version': '版本 3.5',
+                'splash_version': f'版本 {APP_VERSION}',
                 'splash_initializing': '正在启动...',
                 'splash_init_components': '🔧 初始化组件...',
                 'splash_loading_config': '⚙️ 加载配置...',
@@ -4171,7 +4783,7 @@ class AvalonGameManager:
         except:
             return {'language': 'es', 'theme': 'slate', 'startup': False}  # Configuración por defecto
     
-    def save_config(self):
+    def save_config(self, sync=True):
         """Guardar configuración a archivo"""
         try:
             import json
@@ -4184,6 +4796,8 @@ class AvalonGameManager:
             }
             with open(self.config_file, 'w', encoding='utf-8') as f:
                 json.dump(config, f, ensure_ascii=False, indent=4)
+            if sync:
+                self.push_to_cloud()
         except Exception as e:
             print(f"Error saving config: {e}")
     
@@ -5009,6 +5623,7 @@ class AvalonGameManager:
         help_menu.add_command(label=self.get_text('report_bug_menu'), command=self.open_contact_page)
         help_menu.add_command(label=self.get_text('about_menu'), command=self.show_about_dialog)
 
+        # La cuenta se gestiona desde «Mi perfil» (barra lateral).
         self.app_menus = (self.menubar, file_menu, view_menu, help_menu)
         self._apply_menu_colors()
         if not getattr(self, '_menu_move_binding_set', False):
@@ -5082,7 +5697,7 @@ class AvalonGameManager:
         
         # Versión
         version_label = ttk.Label(main_frame,
-                                 text="Versión 3.5",
+                                 text=f"Versión {APP_VERSION}",
                                  style='Dark.TLabel',
                                  font=('Arial', 9, 'italic'))
         version_label.pack(pady=(0, 15))
@@ -7732,7 +8347,11 @@ class AvalonGameManager:
         self.create_menu_bar()
         
         # Actualizar la interfaz principal
-        # Destruir y recrear los elementos principales
+        # Destruir y recrear los elementos principales (el perfil se vuelve a
+        # abrir si estaba abierto, con el idioma y el tema nuevos)
+        view, self.profile_view = getattr(self, 'profile_view', None), None
+        if view is not None:
+            view.destroy()
         for widget in self.root.winfo_children():
             if isinstance(widget, ttk.Frame):
                 widget.destroy()
@@ -7767,6 +8386,7 @@ class AvalonGameManager:
         self.create_filter_buttons(self.navigation_sidebar)
 
         workspace_frame = ttk.Frame(content_frame, style='Dark.TFrame')
+        self.workspace_frame = workspace_frame
         workspace_frame.pack(
             side=tk.LEFT,
             fill=tk.BOTH,
@@ -7777,14 +8397,21 @@ class AvalonGameManager:
         
         header_frame = ttk.Frame(workspace_frame, style='Dark.TFrame')
         header_frame.pack(fill=tk.X, pady=(0, 18))
+        self.header_frame = header_frame
 
         brand_frame = ttk.Frame(header_frame, style='Dark.TFrame')
         brand_frame.pack(fill=tk.X, pady=(0, 8))
         brand_frame.configure(height=36)
         brand_frame.pack_propagate(False)
         self.create_search_bar(brand_frame)
+        # La cuenta y el estado de sincronización se consultan en «Mi perfil»
+        # (barra lateral); encima de la biblioteca solo quedan los juegos.
 
         self.create_scrollable_games_area(workspace_frame)
+        self.profile_view = None
+        if getattr(self, 'active_view', 'library') == 'profile':
+            self.active_view = 'library'
+            self.show_profile_view()
 
     def confirm_manual_update(self):
         """Pedir confirmación antes de iniciar una actualización manual."""
@@ -7836,6 +8463,28 @@ class AvalonGameManager:
         )
         self.filter_frame.pack(fill=tk.X, padx=11, pady=(16, 12))
 
+        # «Mi perfil»: primer elemento de la navegación, justo encima de la biblioteca.
+        self.profile_button = tk.Canvas(
+            self.filter_frame,
+            width=48,
+            height=48,
+            bg=self.sidebar_color,
+            highlightthickness=0,
+            bd=0,
+            cursor='hand2',
+            takefocus=True,
+        )
+        self.profile_button.pack(pady=5)
+        self._profile_button_hover = False
+        self.profile_button.bind('<Button-1>', lambda event: self.show_profile_view())
+        self.profile_button.bind('<Return>', lambda event: self.show_profile_view())
+        self.profile_button.bind('<Enter>', lambda event: self._set_profile_button_hover(True))
+        self.profile_button.bind('<Leave>', lambda event: self._set_profile_button_hover(False))
+        self._sidebar_tooltips = [Tooltip(self.profile_button, lambda: self.ct('profile_tooltip'),
+                                          lambda: self.colors, (self.ui_font_family, 9))]
+        self.sidebar_separator = tk.Frame(self.filter_frame, bg=self.colors['bg_medium'], height=1, width=28)
+        self.sidebar_separator.pack(pady=(4, 4))
+
         self.filter_buttons = {}
         filter_options = (
             ('all', 'all_button'),
@@ -7872,6 +8521,9 @@ class AvalonGameManager:
             )
             self.filter_buttons[filter_name] = button
             setattr(self, attribute_name, button)
+            label_key = {'all': 'all_games'}.get(filter_name, filter_name)
+            self._sidebar_tooltips.append(Tooltip(button, lambda key=label_key: self.get_text(key),
+                                                  lambda: self.colors, (self.ui_font_family, 9)))
 
         self._refresh_filter_button_styles()
 
@@ -7892,7 +8544,7 @@ class AvalonGameManager:
         if not button or not button.winfo_exists():
             return
 
-        selected = self.favorites_filter == filter_name
+        selected = self.favorites_filter == filter_name and getattr(self, 'active_view', 'library') != 'profile'
         background = (
             self.colors['bg_medium'] if selected
             else self.colors['bg_light'] if hovered
@@ -7947,10 +8599,111 @@ class AvalonGameManager:
             button.create_line(24, 23, 29, 26, fill=icon_color, width=2)
 
     def _refresh_filter_button_styles(self):
+        self._draw_profile_button()
         if not getattr(self, 'filter_buttons', None):
             return
         for filter_name in self.filter_buttons:
             self._draw_filter_button(filter_name)
+
+    # ------------------------------------------------------------------
+    # «Mi perfil»
+    # ------------------------------------------------------------------
+    def _set_profile_button_hover(self, hovered):
+        self._profile_button_hover = hovered
+        self._draw_profile_button()
+
+    def _draw_profile_button(self):
+        """Avatar de la barra lateral, con los mismos estados que los filtros."""
+        button = getattr(self, 'profile_button', None)
+        if button is None or not button.winfo_exists():
+            return
+        selected = getattr(self, 'active_view', 'library') == 'profile'
+        hovered = getattr(self, '_profile_button_hover', False)
+        background = (
+            self.colors['bg_medium'] if selected
+            else self.colors['bg_light'] if hovered
+            else self.sidebar_color
+        )
+        button.configure(bg=self.sidebar_color)
+        button.delete('all')
+        if selected:
+            button.create_rectangle(0, 9, 4, 39, fill=self.colors['accent'], outline='')
+        button.create_polygon(
+            7, 5, 41, 5, 45, 9, 45, 39, 41, 43, 7, 43, 3, 39, 3, 9,
+            smooth=True, fill=background, outline='',
+        )
+        logged_in = bool(self.cloud is not None and self.cloud.logged_in)
+        ring = self.colors['accent'] if (selected or hovered) else None
+        images = profile_avatar_images(self, 30, logged_in, ring, background)
+        button.create_image(24, 24, image=images)
+        if logged_in:
+            button.create_text(24, 24, text=profile_initials(self.cloud.display_name),
+                               fill='#D7CAAD', font=(self.ui_font_family, 10, 'bold'))
+
+    def show_profile_view(self):
+        """Mostrar «Mi perfil» en el área de trabajo (una sola vez; si ya está, se actualiza)."""
+        workspace = getattr(self, 'workspace_frame', None)
+        if workspace is None or not workspace.winfo_exists():
+            return None
+        view = getattr(self, 'profile_view', None)
+        if getattr(self, 'active_view', 'library') == 'profile' and view is not None:
+            view.refresh()
+            self._request_profile_data()
+            return view
+        self.active_view = 'profile'
+        self.header_frame.pack_forget()
+        self.canvas.pack_forget()
+        self.profile_view = ProfileView(workspace, self)
+        self.profile_view.frame.pack(fill=tk.BOTH, expand=True)
+        self._refresh_filter_button_styles()
+        self._request_profile_data()
+        return self.profile_view
+
+    def show_library_view(self):
+        """Volver a la biblioteca (sin recargarla: los juegos no cambian)."""
+        if getattr(self, 'active_view', 'library') != 'profile':
+            return
+        self.active_view = 'library'
+        view, self.profile_view = getattr(self, 'profile_view', None), None
+        if view is not None:
+            view.destroy()
+        self.header_frame.pack(fill=tk.X, pady=(0, 18))
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self._refresh_filter_button_styles()
+
+    def _refresh_profile_view(self):
+        view = getattr(self, 'profile_view', None)
+        if view is not None and getattr(self, 'active_view', 'library') == 'profile':
+            try:
+                view.refresh()
+            except tk.TclError:
+                pass
+
+    def _request_profile_data(self):
+        """Pedir a Supabase la verificación del correo y la fecha de creación (una vez por cuenta)."""
+        cloud = self.cloud
+        if cloud is None or not cloud.logged_in or getattr(self, '_profile_fetching', False):
+            return
+        user_id = cloud.user_id
+        if getattr(self, '_profile_fetched_for', None) == user_id:
+            return
+        self._profile_fetching = True
+
+        def done(profile, error):
+            self._profile_fetching = False
+            if error is None and profile and profile.get('id') == user_id:
+                self._profile_fetched_for = user_id
+            elif error is not None and self.cloud.user_id == user_id:
+                print(f"No se pudieron consultar los datos de la cuenta: {error}")
+            self._refresh_profile_view()
+            if self.cloud.logged_in and self.cloud.user_id != user_id and \
+                    getattr(self, 'active_view', 'library') == 'profile':
+                self._request_profile_data()   # la cuenta cambió mientras tanto
+
+        if not cloud.refresh_profile(done):
+            self._profile_fetching = False
+        else:
+            self._refresh_profile_view()
     
     def create_search_bar(self, parent):
         """Crear barra de búsqueda mejorada con efectos y transiciones"""
@@ -8186,6 +8939,7 @@ class AvalonGameManager:
     
     def set_favorites_filter(self, filter_type):
         """Establecer el filtro de biblioteca activo."""
+        self.show_library_view()
         self.favorites_filter = filter_type
         
         # Actualizar colores de botones
@@ -8617,6 +9371,9 @@ class AvalonGameManager:
 
     def _on_mousewheel(self, event):
         """Handle mousewheel scrolling"""
+        if getattr(self, 'active_view', 'library') == 'profile' and getattr(self, 'profile_view', None):
+            self.profile_view.scroll(mousewheel_units(event))
+            return
         # Solo permitir scroll si el contenido es más grande que el canvas
         scrollregion = self.canvas.cget('scrollregion')
         if scrollregion:
@@ -9790,6 +10547,7 @@ class AvalonGameManager:
     def update_filter_button_counters(self):
         """Actualizar el estado visual de los iconos de navegación."""
         self._refresh_filter_button_styles()
+        self._refresh_profile_view()
 
     def record_game_opened(self, game):
         """Persist the timestamp used to order recently opened games."""
@@ -11111,6 +11869,7 @@ class AvalonGameManager:
         game_index = self.games.index(self.edit_original_game)
         previous_game = self.games[game_index]
         self.games[game_index] = {
+            'id': self.edit_original_game.get('id'),
             'name': name,
             'image_path': local_image_path,
             'map_type': map_type,
@@ -11142,9 +11901,14 @@ class AvalonGameManager:
         
         if messagebox.askyesno(confirm_title, confirm_message):
             game_index = self.games.index(game)
+            # Borrado explícito: solo así se elimina después de la nube de esta cuenta.
+            account = self.library_user if self.library_user == self._session_account() else None
+            marked = bool(account) and self.cloud.mark_deleted(game, account)
             self.games.remove(game)
             if not self.save_games():
                 self.games.insert(game_index, game)
+                if marked:
+                    self.cloud.unmark_deleted([game.get('id')], account)
                 return
             self.refresh_games_display()
             
@@ -11173,13 +11937,16 @@ class AvalonGameManager:
                 return []
         return []
     
-    def save_games(self):
-        """Guardar juegos en el archivo local de la biblioteca."""
+    def save_games(self, sync=True):
+        """Guardar juegos en el archivo local de la biblioteca y sincronizarlos con la nube."""
+        ensure_game_ids(self.games)
         temporary_file = f"{self.games_file}.tmp"
         try:
             with open(temporary_file, 'w', encoding='utf-8') as output:
                 json.dump(self.games, output, indent=2, ensure_ascii=False)
             os.replace(temporary_file, self.games_file)
+            if sync:
+                self.push_to_cloud()
             return True
         except OSError as error:
             try:
@@ -11194,8 +11961,47 @@ class AvalonGameManager:
             )
             return False
     
+    CLOUD_CLOSE_TIMEOUT = 8.0  # espera máxima a la sincronización al cerrar
+    CLOUD_LOGOUT_TIMEOUT = 8.0  # ídem al cerrar sesión
+
+    def _wait_cloud_before_exit(self, timeout):
+        """Esperar a que termine la sincronización sin bloquear a Tk.
+
+        Mientras se espera, el hilo principal atiende SOLO las llamadas a Tk que
+        llegan de otros hilos (p. ej. la liberación de una imagen por el
+        recolector de basura en el hilo de sincronización).  Si no se atendieran,
+        ese hilo quedaría esperando al principal y el cierre tardaría todo el
+        tiempo máximo.  No se procesan clics, teclas ni temporizadores de la app.
+        """
+        deadline = time.monotonic() + timeout
+        while not self.cloud.wait_idle(timeout=0.02):
+            if time.monotonic() >= deadline:
+                return False
+            try:
+                while self.root.tk.dooneevent(_tkinter.FILE_EVENTS | _tkinter.DONT_WAIT):
+                    pass
+            except tk.TclError:
+                return self.cloud.wait_idle(timeout=max(0.0, deadline - time.monotonic()))
+        return True
+
     def on_closing(self):
         """Método llamado al cerrar la aplicación para limpiar recursos"""
+        if getattr(self, '_closing', False):
+            return
+        self._closing = True
+        self.stop_periodic_sync()
+        if self.cloud is not None and self.cloud.logged_in:
+            try:
+                self.root.configure(cursor='watch')
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+            self._wait_cloud_before_exit(self.CLOUD_CLOSE_TIMEOUT)
+        if self.cloud is not None:
+            try:
+                self.cloud.shutdown(timeout=0.5)   # hilo de sincronización y reintentos
+            except Exception as error:  # noqa: BLE001 - el cierre debe completarse
+                print(f"No se pudo detener la sincronización: {error}")
         try:
             # Limpiar CEF si está inicializado
             try:
@@ -11241,7 +12047,121 @@ class AvalonGameManager:
         # Crear formulario de edici�n
         self.create_edit_game_form(dialog)
 
+def setup_recovery_links(argv):
+    """Preparar la recepción de enlaces avilon://auth/recovery.
+
+    Devuelve el repartidor de enlaces, o None si el enlace de la línea de
+    órdenes ya se ha entregado a otra instancia de AVILON (este proceso debe
+    terminar sin abrir ninguna ventana).
+    """
+    router = avilon_link.RecoveryLinkRouter()
+    link = avilon_link.find_link_argument(argv[1:])
+    try:
+        channel = avilon_link.LinkChannel(prepare_app_data_dir())
+    except OSError as error:
+        print(f"No se pudo preparar la recepción de enlaces de AVILON: {error}")
+        channel = None
+    if channel is not None and link:
+        # AVILON ya abierto: se le entrega el enlace.  Si no, se arranca otra
+        # instancia SIN el enlace en sus argumentos y se le entrega después.
+        if avilon_link.send_link(channel, link):
+            return None
+        if avilon_link.handoff_to_new_instance(channel, link, avilon_link.relaunch_command(argv)):
+            return None
+    if channel is not None:
+        server = avilon_link.LinkServer(channel)
+        if server.start(router.submit):
+            atexit.register(server.close)
+    if link:
+        router.submit(link)   # no se pudo entregar: lo abre este mismo proceso
+    if sys.platform == 'win32':
+        avilon_link.register_windows_protocol(avilon_link.windows_launch_command())
+    return router
+
+
+def run_account_session(cloud, router, language, available_update=None, after_logout=False, on_root=None):
+    """Una sesión de ventanas de AVILON: ventana de cuenta y/o biblioteca.
+
+    Devuelve True si terminó porque el usuario cerró sesión (hay que volver a
+    mostrar la ventana de cuenta) y False si se cerró la aplicación.
+    ``on_root`` solo lo usan las pruebas para actuar sobre la ventana.
+    """
+    root = tk.Tk()
+    root.withdraw()
+    set_window_icon(root)
+    state = {'logout': False}
+
+    def cancel_pending_timers(event):
+        # El bucle de eventos de Tcl es del hilo, no de la ventana: sin esto, los
+        # temporizadores de esta sesión seguirían disparándose en la siguiente.
+        if event.widget is not root:
+            return
+        try:
+            for timer in root.tk.splitlist(root.tk.call('after', 'info')):
+                root.after_cancel(timer)
+        except tk.TclError:
+            pass
+    root.bind('<Destroy>', cancel_pending_timers, add='+')
+
+    def request_logout():
+        state['logout'] = True
+
+    def launch():
+        router.auth_window = None
+        root.deiconify()
+        router.manager = AvalonGameManager(root, available_update=available_update, cloud=cloud,
+                                           on_logout=request_logout)
+
+    # Con un enlace de recuperación pendiente se abre la ventana de cuenta
+    # aunque se use el modo sin conexión (cerrarla abre la biblioteca).  Tras
+    # cerrar sesión se muestra siempre; cerrarla entonces cierra AVILON.
+    link_pending = router.has_pending()
+    show_auth = cloud.configured and not cloud.logged_in and (
+        after_logout or not cloud.offline_mode or link_pending)
+    if show_auth:
+        router.auth_window = AuthWindow(
+            root,
+            cloud,
+            language=language,
+            logo_path=resource_path('logo.png'),
+            on_success=launch,
+            on_offline=launch,
+            on_close=launch if (cloud.offline_mode and not after_logout) else root.destroy,
+            icon_setter=set_window_icon,
+        )
+    else:
+        launch()
+
+    def deliver_links():
+        try:
+            router.dispatch()
+        except Exception as error:
+            print(f"No se pudo abrir el enlace de recuperación: {error}")
+        try:
+            root.after(250, deliver_links)
+        except tk.TclError:
+            pass   # la ventana principal ya se ha cerrado
+    root.after(250, deliver_links)
+    if on_root is not None:
+        on_root(root)
+    root.mainloop()
+    router.manager = None
+    router.auth_window = None
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+    # Liberar aquí, en el hilo de Tk, las imágenes y variables de la sesión
+    # anterior (nunca desde el hilo de sincronización).
+    gc.collect()
+    return state['logout']
+
+
 def main():
+    router = setup_recovery_links(sys.argv)
+    if router is None:
+        return
+
     def load_config_for_splash():
         """Cargar configuración antes del splash screen"""
         try:
@@ -11262,10 +12182,20 @@ def main():
             return {'language': 'es', 'theme': 'slate', 'startup': False}
     
     def start_main_app():
-        """Iniciar la biblioteca local después del splash."""
-        root = tk.Tk()
-        AvalonGameManager(root, available_update=splash.update_info)
-        root.mainloop()
+        """Iniciar la biblioteca después del splash (pidiendo cuenta si hace falta).
+
+        Al cerrar sesión se cierra la ventana principal y se vuelve a mostrar
+        la ventana de cuenta, con el mismo servicio de nube (sin splash).
+        """
+        cloud = CloudService(prepare_app_data_dir())
+        after_logout = False
+        while True:
+            session_language = load_config_for_splash().get('language', language) if after_logout else language
+            after_logout = run_account_session(cloud, router, session_language,
+                                               available_update=splash.update_info,
+                                               after_logout=after_logout)
+            if not after_logout:
+                break
     
     config = load_config_for_splash()
     language = config.get('language', 'es')

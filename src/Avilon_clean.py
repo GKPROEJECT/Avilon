@@ -1,1 +1,1 @@
-/home/gkproject/Escritorio/GKPROJECT/PROYECTOS/Avilon/Avilon_clean.py
+../Avilon_clean.py

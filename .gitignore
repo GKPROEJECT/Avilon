@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Paquetes generados
+*.pkg.tar.zst
+
+# Supabase local
+supabase/.temp/
+
+# Archivos temporales
+*.log
+.DS_Store

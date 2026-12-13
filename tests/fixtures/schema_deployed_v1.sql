@@ -1,0 +1,240 @@
+create table if not exists public.profiles (
+  id uuid primary key
+    references auth.users (id)
+    on delete cascade,
+  username text not null
+    check (char_length(username) between 3 and 24),
+  created_at timestamptz not null default now()
+);
+
+alter table public.profiles
+  enable row level security;
+
+drop policy if exists "profiles_select_own"
+  on public.profiles;
+create policy "profiles_select_own"
+  on public.profiles
+  for select to authenticated
+  using ((select auth.uid()) = id);
+
+drop policy if exists "profiles_update_own"
+  on public.profiles;
+create policy "profiles_update_own"
+  on public.profiles
+  for update to authenticated
+  using ((select auth.uid()) = id)
+  with check ((select auth.uid()) = id);
+
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  insert into public.profiles (id, username)
+  values (
+    new.id,
+    left(
+      coalesce(
+        nullif(
+          new.raw_user_meta_data ->> 'username',
+          ''
+        ),
+        split_part(new.email, '@', 1),
+        'player'
+      ),
+      24
+    )
+  )
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created
+  on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row
+  execute function public.handle_new_user();
+
+create table if not exists public.games (
+  user_id uuid not null
+    default auth.uid()
+    references auth.users (id)
+    on delete cascade,
+  id uuid not null,
+  name text not null,
+  description text not null default '',
+  map_type text not null default 'image',
+  map_url text not null default '',
+  favorite boolean not null default false,
+  objectives jsonb not null
+    default '[]'::jsonb,
+  date_added text,
+  last_opened_at text,
+  total_play_time bigint not null default 0,
+  cover_sha text,
+  cover_path text,
+  map_sha text,
+  map_path text,
+  created_at timestamptz not null
+    default now(),
+  updated_at timestamptz not null
+    default now(),
+  primary key (user_id, id)
+);
+
+create index if not exists games_user_id_idx
+  on public.games (user_id);
+
+alter table public.games
+  enable row level security;
+
+drop policy if exists "games_select_own"
+  on public.games;
+create policy "games_select_own"
+  on public.games
+  for select to authenticated
+  using ((select auth.uid()) = user_id);
+
+drop policy if exists "games_insert_own"
+  on public.games;
+create policy "games_insert_own"
+  on public.games
+  for insert to authenticated
+  with check ((select auth.uid()) = user_id);
+
+drop policy if exists "games_update_own"
+  on public.games;
+create policy "games_update_own"
+  on public.games
+  for update to authenticated
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id);
+
+drop policy if exists "games_delete_own"
+  on public.games;
+create policy "games_delete_own"
+  on public.games
+  for delete to authenticated
+  using ((select auth.uid()) = user_id);
+
+create table if not exists public.user_settings (
+  user_id uuid primary key
+    default auth.uid()
+    references auth.users (id)
+    on delete cascade,
+  language text not null default 'es',
+  theme text not null default 'slate',
+  keybinds jsonb not null
+    default '{}'::jsonb,
+  updated_at timestamptz not null
+    default now()
+);
+
+alter table public.user_settings
+  enable row level security;
+
+drop policy if exists "settings_select_own"
+  on public.user_settings;
+create policy "settings_select_own"
+  on public.user_settings
+  for select to authenticated
+  using ((select auth.uid()) = user_id);
+
+drop policy if exists "settings_insert_own"
+  on public.user_settings;
+create policy "settings_insert_own"
+  on public.user_settings
+  for insert to authenticated
+  with check ((select auth.uid()) = user_id);
+
+drop policy if exists "settings_update_own"
+  on public.user_settings;
+create policy "settings_update_own"
+  on public.user_settings
+  for update to authenticated
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id);
+
+create or replace function public.touch_updated_at()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+drop trigger if exists games_touch_updated_at
+  on public.games;
+create trigger games_touch_updated_at
+  before update on public.games
+  for each row
+  execute function public.touch_updated_at();
+
+drop trigger if exists settings_touch_updated_at
+  on public.user_settings;
+create trigger settings_touch_updated_at
+  before update on public.user_settings
+  for each row
+  execute function public.touch_updated_at();
+
+insert into storage.buckets
+  (id, name, public, file_size_limit)
+values
+  ('avilon-media', 'avilon-media', false, 52428800)
+on conflict (id) do nothing;
+
+drop policy if exists "avilon_media_select_own"
+  on storage.objects;
+create policy "avilon_media_select_own"
+  on storage.objects
+  for select to authenticated
+  using (
+    bucket_id = 'avilon-media'
+    and (storage.foldername(name))[1]
+      = (select auth.uid())::text
+  );
+
+drop policy if exists "avilon_media_insert_own"
+  on storage.objects;
+create policy "avilon_media_insert_own"
+  on storage.objects
+  for insert to authenticated
+  with check (
+    bucket_id = 'avilon-media'
+    and (storage.foldername(name))[1]
+      = (select auth.uid())::text
+  );
+
+drop policy if exists "avilon_media_update_own"
+  on storage.objects;
+create policy "avilon_media_update_own"
+  on storage.objects
+  for update to authenticated
+  using (
+    bucket_id = 'avilon-media'
+    and (storage.foldername(name))[1]
+      = (select auth.uid())::text
+  )
+  with check (
+    bucket_id = 'avilon-media'
+    and (storage.foldername(name))[1]
+      = (select auth.uid())::text
+  );
+
+drop policy if exists "avilon_media_delete_own"
+  on storage.objects;
+create policy "avilon_media_delete_own"
+  on storage.objects
+  for delete to authenticated
+  using (
+    bucket_id = 'avilon-media'
+    and (storage.foldername(name))[1]
+      = (select auth.uid())::text
+  );
