@@ -1,6 +1,6 @@
 # Maintainer: GKPROEJECT
 pkgname=avilon
-pkgver=4.2
+pkgver=5.0
 pkgrel=1
 pkgdesc='Desktop game library for maps, guides, and resources'
 arch=('any')
@@ -32,11 +32,11 @@ source=(
   'logo.ico'
   'logo.png'
 )
-sha256sums=('52405dd923e7356ef0113f736a61d246130aa6876d0227d8145d90c03604678a'
-            '64d93aed0220795d0e2ae355fee994adaa5898c10501669aca3fa40e5375d930'
+sha256sums=('bb6fe7f4034847742b64e0490464dded053e8969e09a511773a23a67f6091a92'
+            '472f7ca6e93af782920f26e3d7881b21b395762d889cba5c8dc9073532603cee'
             '32e20eb3a71299222722821ea200ddbba928ce81ca72ae1e3372b9b304cb1b3b'
             '40a3f1154cb7a06a7f07de20f32f30d5ef229690be3a13aaf8a9db6e742b4bef'
-            '62d04e04f3d4d7b974a5248f1327db0ab909da1bbe34feed5c281c291a676e76'
+            '98562965f1b7da76b35f4f66494842ee851c179cd7d7c7a95e2ed888ceb5e6e8'
             '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'
             '03520fe8d5e0b3d3739efd83efbaa67b5aeecb2196183bca635459d7529b1c62'
             '56ee0d262488f63f80dd14ee5fe67a92e0db28b70a8e73303ef18b6cdde4d926'

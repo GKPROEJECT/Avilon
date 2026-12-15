@@ -44,6 +44,8 @@ for (const scenario of JSON.parse(scenariosJson)) {
     objects: [...seed.objects],
     fk: seed.fk ?? "cascade",
     fail: { ...(seed.fail ?? {}) },
+    lateUpload: seed.lateUpload ?? null,
+    authDeleted: false,
     calls: [],
   };
   globalThis.__ENV__ = scenario.env ?? globalThis.__ENV__;

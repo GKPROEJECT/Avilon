@@ -1,4 +1,4 @@
-"""Versión interna 4.2 y comparación de versiones del actualizador.
+"""Versión interna 5.0 y comparación de versiones del actualizador.
 
 Sin red: ``urllib.request.urlopen`` se sustituye por un servidor simulado que
 responde como ``/programs/avilon/releases/latest/linux``.  No se descarga ni se
@@ -45,7 +45,7 @@ class VersionTests(unittest.TestCase):
     def setUp(self):
         self.requests = []
 
-    def latest(self, payload, installed="4.2"):
+    def latest(self, payload, installed="5.0"):
         """Ejecutar check_for_updates contra un servidor simulado."""
         def urlopen(request, timeout=None):
             self.requests.append(request.full_url)
@@ -63,15 +63,15 @@ class VersionTests(unittest.TestCase):
         return {"version": version, "platform": platform, "sha256": "a" * 64}
 
     # 1. versión interna --------------------------------------------------------------
-    def test_internal_version_is_4_2(self):
-        self.assertEqual(Avilon_clean.APP_VERSION, "4.2")
-        self.assertEqual(Avilon_clean.parse_version(Avilon_clean.APP_VERSION), (4, 2))
+    def test_internal_version_is_5_0(self):
+        self.assertEqual(Avilon_clean.APP_VERSION, "5.0")
+        self.assertEqual(Avilon_clean.parse_version(Avilon_clean.APP_VERSION), (5,))
 
     def test_splash_and_about_take_the_version_from_app_version(self):
         translations = Avilon_clean.AvalonGameManager.load_translations(types.SimpleNamespace())
         self.assertEqual(len(translations), 10)
         for language, texts in translations.items():
-            self.assertTrue(texts["splash_version"].endswith(" 4.2"), (language, texts["splash_version"]))
+            self.assertTrue(texts["splash_version"].endswith(" 5.0"), (language, texts["splash_version"]))
         # Una sola fuente: si cambia APP_VERSION, cambia el splash.
         with mock.patch.object(Avilon_clean, "APP_VERSION", "9.9"):
             translations = Avilon_clean.AvalonGameManager.load_translations(types.SimpleNamespace())
@@ -81,33 +81,37 @@ class VersionTests(unittest.TestCase):
         about = inspect.getsource(Avilon_clean.AvalonGameManager.show_about_dialog)
         self.assertIn('f"Versión {APP_VERSION}"', about)
         source = inspect.getsource(Avilon_clean)
-        self.assertNotIn('"3.5"', source)
-        self.assertNotIn("'3.5'", source)
+        for old in ("3.5", "4.2"):
+            self.assertNotIn(f'"{old}"', source)
+            self.assertNotIn(f"'{old}'", source)
 
     # 2-4. comparación con el servidor ------------------------------------------------
-    def test_installed_3_5_detects_published_4_2(self):
-        result = self.latest(self.release("4.2"), installed="3.5")
-        self.assertEqual(result["version"], "4.2")
-        self.assertEqual(result["download_url"],
-                         f"{Avilon_clean.UPDATE_SERVER}/programs/avilon/releases/4.2/linux/download")
-        self.assertEqual(self.requests, [Avilon_clean.UPDATE_CHECK_URL])
+    def test_installed_older_versions_detect_published_5_0(self):
+        for installed in ("4.2", "3.5"):
+            self.requests = []
+            result = self.latest(self.release("5.0"), installed=installed)
+            self.assertEqual(result["version"], "5.0", installed)
+            self.assertEqual(result["download_url"],
+                             f"{Avilon_clean.UPDATE_SERVER}/programs/avilon/releases/5.0/linux/download")
+            self.assertEqual(self.requests, [Avilon_clean.UPDATE_CHECK_URL])
 
-    def test_installed_4_2_does_not_offer_published_3_5(self):
-        self.assertIsNone(self.latest(self.release("3.5")))
+    def test_installed_5_0_does_not_offer_published_4_2_or_3_5(self):
+        for version in ("4.2", "3.5"):
+            self.assertIsNone(self.latest(self.release(version)), version)
         self.assertEqual(self.printed, [], "no es un error: simplemente no hay actualización")
 
-    def test_installed_4_2_ignores_same_version(self):
-        for version in ("4.2", "4.2.0", "4.2.0.0"):
+    def test_installed_5_0_ignores_same_version(self):
+        for version in ("5.0", "5", "5.0.0", "5.0.0.0"):
             self.assertIsNone(self.latest(self.release(version)), version)
 
-    def test_installed_4_2_detects_future_4_3(self):
-        for version in ("4.3", "4.2.1", "5.0", "4.10"):
+    def test_installed_5_0_detects_future_versions(self):
+        for version in ("5.1", "5.0.1", "6.0", "5.10"):
             result = self.latest(self.release(version))
             self.assertIsNotNone(result, version)
             self.assertEqual(result["version"], version)
 
     def test_older_versions_are_never_updates(self):
-        for version in ("4.1", "4.1.9", "3.5", "1", "0.9"):
+        for version in ("4.9", "4.10", "4.2.1", "3.5", "1", "0.9"):
             self.assertIsNone(self.latest(self.release(version)), version)
 
     def test_comparison_is_numeric_not_textual(self):
@@ -117,8 +121,11 @@ class VersionTests(unittest.TestCase):
         self.assertFalse(Avilon_clean.is_newer_version("4.2.0", "4.2"))
         self.assertTrue(Avilon_clean.is_newer_version("4.2", "3.5"))
         self.assertFalse(Avilon_clean.is_newer_version("3.5", "4.2"))
-        self.assertTrue(Avilon_clean.is_newer_version("4.3"))          # contra APP_VERSION
-        self.assertFalse(Avilon_clean.is_newer_version("3.5"))
+        self.assertTrue(Avilon_clean.is_newer_version("5.1"))          # contra APP_VERSION
+        self.assertFalse(Avilon_clean.is_newer_version("4.2"))
+        self.assertFalse(Avilon_clean.is_newer_version("5.0"))
+        self.assertTrue(Avilon_clean.is_newer_version("5.0", "4.2"))
+        self.assertFalse(Avilon_clean.is_newer_version("4.2", "5.0"))
 
     # 5. plataformas --------------------------------------------------------------------
     def test_only_linux_releases_are_offered(self):
@@ -139,7 +146,7 @@ class VersionTests(unittest.TestCase):
                 self.assertTrue(splash.update_check_finished, "Windows no espera al actualizador")
 
     def test_download_url_still_belongs_to_the_update_server(self):
-        result = self.latest(self.release("4.3"))
+        result = self.latest(self.release("5.1"))
         Avilon_clean._validate_update_url(result["download_url"])   # no lanza
 
     # 6. errores ------------------------------------------------------------------------

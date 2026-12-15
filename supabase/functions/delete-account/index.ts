@@ -21,8 +21,10 @@
 //  2. Auth: borrar el usuario (borrado definitivo, no "soft delete").  Las
 //     tablas profiles, games y user_settings referencian auth.users con
 //     ON DELETE CASCADE: se borran en la misma transacción.
-//  3. Comprobar: el usuario ya no existe y no quedan filas de ese UUID en
-//     ninguna tabla (si la base real no tuviera la cascada, se borran aquí).
+//  3. Comprobar: el usuario ya no existe, no queda ningún archivo en "<uuid>/"
+//     (barrido final por si otro equipo subió algo entre 1 y 2) y no quedan
+//     filas de ese UUID en ninguna tabla (si la base real no tuviera la
+//     cascada, se borran aquí).
 //
 // Respuestas: 200 {deleted:true,user_id,removed_files}; 4xx/5xx {error, message,
 // data_removed[, account_deleted]}.  data_removed=true indica que algo se borró antes del fallo:
@@ -190,6 +192,10 @@ Deno.serve(async (request: Request) => {
   try {
     const { data: still } = await admin.auth.admin.getUserById(userId);
     if (still?.user) return fail(502, "auth_failed", "La cuenta sigue existiendo.", true);
+    // Barrido final de Storage: otro equipo con una sesión todavía válida pudo
+    // subir algo entre el paso 2 y el 3.  Sin este barrido quedaría un archivo
+    // huérfano de una cuenta que ya no existe.
+    removedFiles += await removeObjects(admin, userId);
     let left = await remainingRows(admin, userId);
     if (left.length) {
       await deleteRows(admin, userId);

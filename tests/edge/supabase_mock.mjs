@@ -77,7 +77,10 @@ export function createClient(url, key, _options) {
               sb.tables.profiles.some((r) => r.id === id);
             if (blocked) return { data: null, error: { message: "violates foreign key constraint" } };
           }
+          // Otro equipo con una sesión aún válida sube un archivo justo antes del borrado.
+          if (sb.lateUpload) sb.objects.push(...sb.lateUpload);
           delete sb.users[id];
+          sb.authDeleted = true;
           for (const [token, owner] of Object.entries(sb.tokens)) if (owner === id) delete sb.tokens[token];
           if (sb.fk === "cascade") cascade(sb, id);
           return { data: {}, error: null };
@@ -94,6 +97,9 @@ export function createClient(url, key, _options) {
           async list(folder, { limit = 100, offset = 0 } = {}) {
             sb.calls.push(`list ${folder} ${offset}`);
             if (sb.fail.storage_list) return { data: null, error: { message: "list falló" } };
+            if (sb.fail.storage_list_after_auth && sb.authDeleted) {
+              return { data: null, error: { message: "list falló tras borrar el usuario" } };
+            }
             const prefix = `${folder}/`;
             const children = new Map();
             for (const key of sb.objects) {

@@ -27,6 +27,7 @@ import uuid
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCHEMA = os.path.join(ROOT, "supabase", "schema.sql")
 MIGRATION = os.path.join(ROOT, "supabase", "migrations", "002_trigger_and_rls.sql")
+MEDIA_MIGRATION = os.path.join(ROOT, "supabase", "migrations", "003_profile_media.sql")
 DEPLOYED_V1 = os.path.join(ROOT, "tests", "fixtures", "schema_deployed_v1.sql")
 PUBLIC_TABLES = ("profiles", "games", "user_settings")
 
@@ -151,8 +152,14 @@ class StaticSchemaTests(unittest.TestCase):
         self.assertIn("left(requested, 24)", body)
         self.assertIn("on conflict (id) do nothing", body)
 
+    def test_profile_columns_are_defined_once(self):
+        create = re.search(r"create table if not exists public\.profiles \((.*?)\n\);", self.schema, re.S).group(1)
+        self.assertNotIn("avatar_path", create, "las columnas nuevas solo en el alter (como la migración)")
+        for column in ("avatar_path", "banner_path", "media_updated_at"):
+            self.assertEqual(len(re.findall(rf"add column if not exists {column}\b", self.schema)), 1)
+
     def test_files_survive_copy_paste(self):
-        for path in (SCHEMA, MIGRATION):
+        for path in (SCHEMA, MIGRATION, MEDIA_MIGRATION):
             with self.subTest(file=os.path.basename(path)):
                 text = read(path)
                 self.assertTrue(text.isascii())
@@ -162,6 +169,82 @@ class StaticSchemaTests(unittest.TestCase):
                 self.assertLessEqual(max(len(line) for line in text.splitlines()), 55)
                 self.assertEqual(text.count("$$") % 2, 0)
                 self.assertEqual(text.count("("), text.count(")"))
+
+
+class ProfileMediaMigrationTests(unittest.TestCase):
+    """Migración 003: foto y portada del perfil (solo rutas; los ficheros, en Storage)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.schema = read(SCHEMA)
+        cls.media = read(MEDIA_MIGRATION)
+        cls.stmts = statements(cls.media)
+
+    def test_adds_nullable_path_columns_only(self):
+        for column in ("avatar_path text", "banner_path text", "media_updated_at timestamptz"):
+            self.assertIn(f"add column if not exists {column}", " ".join(self.media.split()))
+            self.assertIn(column, " ".join(self.schema.split()))
+        self.assertNotRegex(self.media, r"not null|bytea|base64|jsonb",
+                            "solo rutas opcionales: los perfiles existentes siguen valiendo")
+        self.assertNotRegex(self.media.lower(), r"\b(drop table|drop column|delete from|truncate)\b")
+
+    def test_paths_must_point_to_the_own_folder(self):
+        for kind in ("avatar", "banner"):
+            check = next(st for st in self.stmts if f"add constraint profiles_{kind}_path_own" in st)
+            self.assertIn(f"{kind}_path is null", check)
+            self.assertIn("'^' || id::text", check, "la ruta empieza por el uuid de la fila")
+            self.assertIn(f"/profile/{kind}-", check)
+            self.assertIn("[.](webp|png|jpe?g)$", check)
+            self.assertIn(check, statements(self.schema))
+
+    def test_privileges_only_allow_updating_the_allowed_columns(self):
+        # No presupone la migración 002: quita el UPDATE de tabla (el que Supabase
+        # concede por defecto) y concede solo las columnas editables del perfil.
+        revoke = "revoke update on table public.profiles from authenticated"
+        grant = "grant update (username, avatar_path, banner_path) on table public.profiles to authenticated"
+        grants = [st for st in self.stmts if st.startswith("grant")]
+        self.assertEqual(grants, [grant])
+        self.assertLess(self.stmts.index(revoke), self.stmts.index(grant), "primero se revoca, después se concede")
+        for statement in (revoke, grant):
+            self.assertIn(statement, statements(self.schema))
+        schema_stmts = statements(self.schema)
+        self.assertLess(schema_stmts.index("grant update (username) on table public.profiles to authenticated"),
+                        schema_stmts.index(revoke), "schema.sql termina con los mismos permisos que 002 + 003")
+        self.assertNotRegex(" ".join(grants), r"media_updated_at|\bid\b|created_at", "nunca columnas del servidor")
+        self.assertNotRegex(self.media, r"grant (select|insert|delete)|to anon|to public")
+        self.assertIn("revoke execute on function public.touch_profile_media() from public, anon, authenticated",
+                      self.stmts)
+
+    def test_no_policy_or_storage_change(self):
+        self.assertEqual(policies(self.media), {}, "se reutilizan las políticas de profiles y de avilon-media")
+        self.assertNotIn("storage.", self.media)
+        self.assertNotIn("security definer", self.media)
+        self.assertEqual(policies(read(DEPLOYED_V1) + "\n" + read(MIGRATION) + "\n" + self.media),
+                         policies(self.schema))
+
+    def test_media_timestamp_trigger(self):
+        body = re.search(r"create or replace function public\.touch_profile_media\(\).*?\$\$;", self.media, re.S)
+        self.assertIsNotNone(body)
+        self.assertIn("set search_path = ''", body.group(0))
+        self.assertIn("is distinct from", body.group(0))
+        self.assertIn("new.media_updated_at = old.media_updated_at", body.group(0),
+                      "la fecha no se puede falsificar aunque quedara algún permiso de más")
+        self.assertIn(body.group(0), self.schema)
+        self.assertIn("before update on public.profiles", " ".join(self.media.split()))
+
+    def test_client_paths_match_the_database_rule(self):
+        import sys
+        sys.path.insert(0, ROOT)
+        import avilon_cloud as ac
+        uid = "aaaaaaaa-0000-4000-8000-000000000001"
+        rule = r"^{uid}/profile/{kind}-[A-Za-z0-9_-]{{1,64}}[.](webp|png|jpe?g)$"
+        for kind in ("avatar", "banner"):
+            key = f"{uid}/profile/{kind}-0123456789abcdef01234567.webp"
+            self.assertRegex(key, rule.format(uid=uid, kind=kind))
+            self.assertTrue(ac.CloudService.valid_profile_media_key(key, uid, kind))
+            service = ac.CloudService.__new__(ac.CloudService)
+            generated = service.profile_media_key(uid, kind, b"datos", ".webp")
+            self.assertRegex(generated, rule.format(uid=uid, kind=kind))
 
 
 SUPABASE_STUB = r"""
@@ -235,6 +318,8 @@ class DatabaseIntegrationTests(unittest.TestCase):
             """)
             cls.psql(cls.dsn, read(MIGRATION))
             cls.psql(cls.dsn, read(MIGRATION))  # idempotente
+            cls.psql(cls.dsn, read(MEDIA_MIGRATION))
+            cls.psql(cls.dsn, read(MEDIA_MIGRATION))  # idempotente
         else:
             cls.psql(cls.dsn, read(SCHEMA))
         cls.psql(cls.dsn, f"""
@@ -425,6 +510,53 @@ class DatabaseIntegrationTests(unittest.TestCase):
             self.A, "with c as (delete from storage.objects where name like 'bbbb%' returning 1) select count(*) from c;"), "0")
 
 
+    # -- Foto y portada del perfil (migración 003) ---------------------------
+    def media_key(self, uid, kind="avatar"):
+        return f"{uid}/profile/{kind}-0123456789abcdef01234567.webp"
+
+    def test_profile_media_existing_rows_have_no_images(self):
+        uid = self.LEGACY if self.MODE == "upgrade" else self.B
+        self.assertEqual(self.value(uid, "select coalesce(avatar_path, '-') || coalesce(banner_path, '-') "
+                                         "from public.profiles;"), "--")
+
+    def test_profile_media_set_own_paths_and_timestamp(self):
+        self.assertEqual(self.value(self.A, f"""
+            with c as (update public.profiles
+                       set avatar_path = '{self.media_key(self.A)}',
+                           banner_path = '{self.media_key(self.A, "banner")}'
+                       returning media_updated_at is not null)
+            select * from c;"""), "t")
+        self.assertEqual(self.value(self.A, "with c as (update public.profiles set avatar_path = null "
+                                            "returning avatar_path is null) select * from c;"), "t")
+
+    def test_profile_media_cannot_point_to_other_folders(self):
+        for key in (self.media_key(self.B), f"{self.A}/g/cover.png", f"{self.A}/profile/avatar-x.exe",
+                    f"{self.A}/profile/banner-x.webp", "otra/ruta.webp"):
+            with self.subTest(key=key):
+                self.assertIn("check constraint", self.denied(
+                    self.A, f"update public.profiles set avatar_path = '{key}';"))
+
+    def test_profile_media_cannot_touch_other_rows_or_server_columns(self):
+        self.assertEqual(self.value(self.A, f"""
+            with c as (update public.profiles set avatar_path = null
+                       where id = '{self.B}' returning 1) select count(*) from c;"""), "0")
+        self.assertIn("permission denied", self.denied(
+            self.A, "update public.profiles set media_updated_at = now();"))
+        self.assertEqual(self.value(self.A, f"select count(*) from public.profiles where id = '{self.B}';"), "0")
+
+    def test_profile_media_storage_folder_is_private(self):
+        self.psql(self.dsn, f"insert into storage.objects (bucket_id, name) values "
+                            f"('avilon-media', '{self.media_key(self.B)}');")
+        self.assertEqual(self.value(
+            self.A, f"select count(*) from storage.objects where name = '{self.media_key(self.B)}';"), "0")
+        self.assertIn("row-level security", self.denied(self.A, f"""
+            insert into storage.objects (bucket_id, name) values ('avilon-media', '{self.media_key(self.B)}');"""))
+        self.assertEqual(self.value(self.A, f"""
+            with c as (insert into storage.objects (bucket_id, name)
+                       values ('avilon-media', '{self.media_key(self.A)}') returning 1)
+            select count(*) from c;"""), "1")
+
+
 class FreshInstallTests(DatabaseIntegrationTests):
     MODE = "fresh"
 
@@ -441,6 +573,59 @@ class FreshInstallNoDefaultsTests(DatabaseIntegrationTests):
 class UpgradeNoDefaultsTests(DatabaseIntegrationTests):
     MODE = "upgrade"
     DEFAULT_PRIVILEGES = False
+
+
+@unittest.skipUnless(os.environ.get("AVILON_TEST_PG_DSN") and shutil.which("psql"),
+                     "define AVILON_TEST_PG_DSN (PostgreSQL local de pruebas) para ejecutar estas pruebas")
+class ProfileMediaWithout002Tests(unittest.TestCase):
+    """Proyecto con el esquema desplegado v1 y los permisos por defecto de Supabase,
+    SIN la migración 002, al que se aplica directamente la 003."""
+
+    # Referencias tomadas al definir la clase (el nombre se borra al final del módulo).
+    psql = staticmethod(DatabaseIntegrationTests.psql)
+    with_database = staticmethod(DatabaseIntegrationTests.with_database)
+    A = "aaaaaaaa-0000-0000-0000-000000000001"
+    B = "bbbbbbbb-0000-0000-0000-000000000002"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.admin_dsn = os.environ["AVILON_TEST_PG_DSN"]
+        cls.database = f"avilon_test_{uuid.uuid4().hex[:10]}"
+        psql = cls.psql
+        psql(cls.admin_dsn, f"create database {cls.database}")
+        cls.dsn = cls.with_database(cls.admin_dsn, cls.database)
+        psql(cls.dsn, SUPABASE_STUB + SUPABASE_DEFAULT_PRIVILEGES)
+        psql(cls.dsn, read(DEPLOYED_V1))
+        psql(cls.dsn, f"""
+            insert into auth.users (id, email, raw_user_meta_data) values
+              ('{cls.A}', 'alice@example.com', '{{"username": "Alice"}}'),
+              ('{cls.B}', 'bob@example.com', '{{"username": "Bob"}}');""")
+        psql(cls.dsn, read(MEDIA_MIGRATION))
+        psql(cls.dsn, read(MEDIA_MIGRATION))  # idempotente
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.psql(cls.admin_dsn, f"drop database if exists {cls.database} with (force)")
+
+    def run_as(self, uid, sql):
+        return self.psql(
+            self.dsn, f"set role authenticated;\nselect set_config('request.jwt.claim.sub', '{uid}', false);\n{sql}",
+            check=False)
+
+    def test_only_allowed_columns_are_writable(self):
+        key = f"{self.A}/profile/avatar-0123456789abcdef01234567.webp"
+        ok = self.run_as(self.A, f"update public.profiles set username = 'AliceNew', avatar_path = '{key}';")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        for column, value in (("media_updated_at", "now()"), ("created_at", "now()"), ("id", f"'{self.B}'")):
+            with self.subTest(column=column):
+                result = self.run_as(self.A, f"update public.profiles set {column} = {value};")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("permission denied", result.stderr)
+
+    def test_paths_of_other_accounts_are_rejected(self):
+        key = f"{self.B}/profile/avatar-0123456789abcdef01234567.webp"
+        result = self.run_as(self.A, f"update public.profiles set avatar_path = '{key}';")
+        self.assertIn("check constraint", result.stderr)
 
 
 del DatabaseIntegrationTests  # solo se ejecutan las dos variantes

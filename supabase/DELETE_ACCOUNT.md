@@ -1,7 +1,8 @@
 # Eliminación de cuentas (Edge Function `delete-account`)
 
-AVILON 4.2 permite eliminar la cuenta desde «Mi perfil → Eliminar cuenta». El
-borrado de Supabase Auth necesita privilegios de administrador, así que lo hace
+AVILON 4.2 permite eliminar la cuenta desde «Mi perfil → Eliminar cuenta», y la
+web desde «Mi cuenta → Perfil → Zona de peligro → Eliminar mi cuenta». Ambos usan
+la misma función. El borrado de Supabase Auth necesita privilegios de administrador, así que lo hace
 esta Edge Function en el servidor. La clave de servicio **nunca** está en AVILON
 ni en la web: Supabase la inyecta en la función como `SUPABASE_SERVICE_ROLE_KEY`.
 
@@ -14,13 +15,34 @@ Todo lo vinculado al UUID del usuario que llama:
 
 | Dato | Cómo |
 |---|---|
-| Archivos en `avilon-media/<uuid>/…` (portadas y mapas) | Storage API: lista recursiva con paginación y borrado en lotes de 100. Se comprueba que no queda nada. |
+| Archivos en `avilon-media/<uuid>/…` (portadas y mapas de los juegos, foto y portada del perfil en `<uuid>/profile/`) | Storage API: lista recursiva con paginación y borrado en lotes de 100. Se comprueba que no queda nada. **Después de borrar el usuario de Auth se repite el barrido**, por si otro equipo con una sesión aún válida subió algo entre medias. |
 | Usuario de Supabase Auth | `auth.admin.deleteUser(uuid, false)`: borrado definitivo, no «soft delete». Sus sesiones y refresh tokens desaparecen con él. |
 | `profiles`, `games`, `user_settings` | `ON DELETE CASCADE` hacia `auth.users` (ver `schema.sql`). Si la base real no tuviera la cascada, la función borra las filas de ese UUID y repite. Al final comprueba que no queda ninguna fila. |
 
 No hay más tablas, buckets ni funciones RPC con datos de usuario. Esto se
 verificó en `schema.sql`, en las migraciones, en el código de AVILON y en el de
-la web.
+la web, y el 2026-12-14 en el proyecto real con una consulta de solo lectura. Las
+únicas claves foráneas hacia `auth.users` fuera del esquema `auth` son las de
+`profiles`, `games` y `user_settings`, y las tres son `ON DELETE CASCADE`. No hay
+tabla de donaciones.
+
+### Qué se conserva y por qué
+
+- **Justificantes de donaciones:** AVILON no los guarda. Los conserva Stripe,
+  como responsable de esos datos de pago, según sus propias obligaciones legales.
+  En el Payment Link, la web solo envía el UUID de la cuenta
+  (`client_reference_id`) y el correo. Esos datos quedan en Stripe y no se pueden
+  borrar desde AVILON. Si hace falta, se gestionan desde el panel de Stripe.
+- **Registros técnicos de Supabase:** la auditoría de Auth y los registros de la
+  propia función, que incluyen el UUID. Los guarda y borra Supabase según la
+  retención de tu plan. Solo tienen acceso los administradores del proyecto.
+- **Copias locales del escritorio:** si se elimina la cuenta desde la web, la web
+  no puede acceder a los equipos del usuario. Se le avisa en el diálogo. Desde el
+  programa sí se borran.
+
+Revisa la política de privacidad de la web (`/privacidad`) para que describa este
+derecho de supresión y estos plazos. La política está en el bundle compilado de la
+web y no se ha modificado.
 
 ## Seguridad
 
@@ -34,8 +56,48 @@ la web.
 - **Alcance:** solo se borran claves que empiezan por `<uuid>/`.
 - **Orden y reintentos:** primero Storage y después Auth. Si falla Storage, la
   cuenta y sus filas siguen intactas. Repetir la operación nunca hace daño.
+- **Reautenticación (web):** antes de llamar a la función, la web pide la
+  contraseña y vuelve a iniciar sesión (`signInWithPassword`). Así comprueba que
+  quien pulsa el botón conoce la contraseña, y la petición sale con un token
+  recién emitido. También exige escribir el correo de la cuenta y marcar la casilla
+  «Entiendo…».
+  - **Límite:** la función no exige un inicio de sesión reciente. Exigirlo en el
+    servidor (por ejemplo, con el `iat`/`amr` del JWT) rompería AVILON 4.2 de
+    escritorio, que llama con su sesión guardada tras una doble confirmación.
+    Quien robe un token de acceso válido podría llamar a la función directamente,
+    igual que hoy podría borrar la biblioteca con ese mismo token.
+- **CORS:** la función responde con `Access-Control-Allow-Origin: *`. No supone
+  riesgo de CSRF, porque sin un token válido en `Authorization` la respuesta es
+  401.
 
-## Despliegue (configuración manual pendiente)
+## Despliegue
+
+**Estado el 2026-12-14** (`supabase functions list`): `delete-account` está
+desplegada (versión 1, ACTIVE, `verify_jwt: false`). Su código es idéntico al
+del repositorio **antes** de añadir el barrido final de Storage. La versión
+desplegada funciona con la web y con el escritorio. Para tener también el barrido
+final, vuelve a desplegarla con el comando de abajo. El cambio no modifica las
+respuestas: es compatible con AVILON 4.2.
+
+### Limpiar archivos huérfanos (procedimiento)
+
+Tras una eliminación, un equipo con un token de acceso emitido antes del borrado
+(caduca en 1 hora como máximo) aún podría subir un archivo a `<uuid>/`. La
+función hace un barrido final, pero lo que se suba después solo se detecta así
+(solo lectura):
+
+```sql
+select o.name, o.created_at
+from storage.objects o
+where o.bucket_id = 'avilon-media'
+  and not exists (
+    select 1 from auth.users u
+    where u.id::text = (storage.foldername(o.name))[1]
+  );
+```
+
+Bórralos desde el panel: Storage → `avilon-media` → carpeta `<uuid>` → Delete.
+Conviene hacerlo de vez en cuando, por ejemplo una vez al mes.
 
 Necesitas la CLI de Supabase y haber iniciado sesión en ella (`supabase login`).
 Desde `~/Proyectos/Avilon`:

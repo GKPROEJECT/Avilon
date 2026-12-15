@@ -93,6 +93,9 @@ SCENARIOS = [
     call("auth_fails_once", fail={"delete_user": 1}),
     call("auth_fails_always", fail={"delete_user": 99}),
     call("many_files", objects=[f"{A}/g{i // 10}/cover-{i}.png" for i in range(2500)] + [f"{B}/x.png"]),
+    call("late_upload", lateUpload=[f"{A}/profile/avatar-tarde.webp", f"{A}/g9/cover-tarde.png"]),
+    call("final_sweep_fails", lateUpload=[f"{A}/profile/avatar-tarde.webp"],
+         fail={"storage_list_after_auth": True}),
 ]
 
 
@@ -196,6 +199,22 @@ class EdgeFunctionTests(unittest.TestCase):
         self.assertEqual(result["body"]["removed_files"], 2500)
         self.assertEqual(result["objects"], [f"{B}/x.png"])
         self.assertTrue(all(int(c.split()[1]) <= 100 for c in result["calls"] if c.startswith("remove")))
+
+    def test_files_uploaded_during_deletion_are_swept_after_auth(self):
+        result = self.result("late_upload")
+        self.assertEqual(result["status"], 200, result["body"])
+        self.assertEqual(result["body"]["removed_files"], 6)
+        self.assert_a_gone(result)
+        self.assert_b_intact(result)
+        self.assertIn(f"{A}x/no-es-de-a.png", result["objects"])
+
+    def test_failed_final_sweep_reports_cleanup_failed(self):
+        result = self.result("final_sweep_fails")
+        self.assertEqual((result["status"], result["body"]["error"]), (502, "cleanup_failed"))
+        self.assertTrue(result["body"]["account_deleted"])
+        self.assertTrue(result["body"]["data_removed"])
+        self.assertNotIn(A, result["users"])
+        self.assert_b_intact(result)
 
     def test_service_key_is_only_read_from_the_server_environment(self):
         source = read(FUNCTION)
@@ -529,7 +548,8 @@ class AppDeletionTests(test_profile.ProfileAppTests):
         app = self.open_profile()
         buttons = self.view().buttons
         self.assertNotIn("sync", buttons, "«Sincronizar ahora» ya no está en el perfil")
-        self.assertEqual(sorted(buttons), ["delete_account", "logout"])
+        # Acciones de la cuenta y edición de la foto/portada del perfil.
+        self.assertEqual(sorted(buttons), ["change_banner", "change_photo", "delete_account", "logout"])
         texts = widget_texts(self.view().frame)
         self.assertNotIn("Sincronizar ahora", texts)
         self.assertIn("Eliminar cuenta", texts)

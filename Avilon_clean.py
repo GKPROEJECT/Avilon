@@ -33,7 +33,7 @@ import avilon_link
 
 # Configuración del actualizador Linux
 # Versión real de la aplicación: la usan el actualizador, el splash y «Acerca de».
-APP_VERSION = "4.2"
+APP_VERSION = "5.0"
 
 UPDATE_SERVER = "https://desktop-7btaoqb.tail65f39c.ts.net"
 UPDATE_CHECK_URL = (
@@ -681,9 +681,10 @@ class UpdateWindow:
 class SplashScreen:
 
 
-    def __init__(self, language='es', translations=None):
+    def __init__(self, language='es', translations=None, theme='slate'):
         self.language = language
         self.translations = translations if translations else {}
+        self.theme = theme
 
         # Estado del comprobador de actualizaciones
         self.update_info = None
@@ -701,7 +702,9 @@ class SplashScreen:
         
         # Configurar ventana sin bordes y centrada
         self.splash.overrideredirect(True)
-        self.splash.configure(bg='#080d18')
+        self.palette = self.build_palette(theme)
+        self.font_family = tkFont.nametofont('TkDefaultFont', root=self.splash).actual('family')
+        self.splash.configure(bg=self.palette['bg'])
         self.splash_width = 640
         self.splash_height = 440
         self.splash_geometry = center_window_on_primary_monitor(
@@ -714,7 +717,7 @@ class SplashScreen:
             width=self.splash_width,
             height=self.splash_height,
             highlightthickness=0,
-            bg='#080d18'
+            bg=self.palette['bg']
         )
         self.canvas.pack(fill=tk.BOTH, expand=True)
         
@@ -770,179 +773,216 @@ class SplashScreen:
         self.update_check_finished = True
 
         
+    # Composición (coordenadas verticales del contenido)
+    LOGO_Y = 124
+    LOGO_SIZE = 128
+    TITLE_Y = 242
+    TAGLINE_Y = 280
+    SUBTITLE_Y = 306
+    PROGRESS_Y = 350
+    STATUS_Y = 372
+    VERSION_Y = 414
+
+    @staticmethod
+    def _hex_to_rgb(color):
+        color = color.lstrip('#')
+        return tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
+
+    @classmethod
+    def blend(cls, top, bottom, alpha):
+        """top * alpha + bottom * (1 - alpha)."""
+        t, b = cls._hex_to_rgb(top), cls._hex_to_rgb(bottom)
+        return '#%02x%02x%02x' % tuple(round(x * alpha + y * (1 - alpha)) for x, y in zip(t, b))
+
+    @classmethod
+    def luminance(cls, color):
+        def channel(v):
+            v /= 255
+            return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+        r, g, b = (channel(v) for v in cls._hex_to_rgb(color))
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    @classmethod
+    def build_palette(cls, theme):
+        """Colores del splash a partir del tema guardado por el usuario."""
+        themes = AvalonGameManager.__new__(AvalonGameManager).load_themes()
+        colors = themes.get(theme) or themes['slate']
+        bg = colors['bg_dark']
+        text = colors.get('text_primary', colors['text'])
+        accent = colors['accent']
+        light = cls.luminance(bg) > 0.5
+        return {
+            'bg': bg,
+            'light': light,
+            'text': text,
+            'secondary': colors.get('text_secondary', text),
+            'muted': colors.get('text_muted', text),
+            'accent': accent,
+            'accent_end': colors.get('accent_hover', accent),
+            'border': cls.blend(text, bg, 0.12),
+            'track': cls.blend(text, bg, 0.10),
+            'glow': accent,
+            'disc': cls.blend(text, bg, 0.88) if light else cls.blend(text, bg, 0.05),
+            'disc_ring': cls.blend(accent, bg, 0.55 if light else 0.35),
+        }
+
     def create_gradient_background(self):
-        """Draw a restrained gaming backdrop with a framed content panel."""
-        colors = [
-            '#080d18',
-            '#0b1220',
-            '#101a2a',
-            '#121d30',
-            '#101a2a',
-            '#0b1220',
-            '#080d18'
-        ]
-        
-        height_per_section = self.splash_height // len(colors)
-        
-        for i, color in enumerate(colors):
-            y1 = i * height_per_section
-            y2 = (self.splash_height if i == len(colors) - 1
-                  else (i + 1) * height_per_section)
-            self.canvas.create_rectangle(
-                0, y1, self.splash_width, y2,
-                fill=color, outline=color
-            )
-    
+        """Fondo liso del tema con un halo suave del color de acento tras el logotipo."""
+        from PIL import ImageDraw, ImageFilter
+        width, height = self.splash_width, self.splash_height
+        palette = self.palette
+        image = Image.new('RGB', (width, height), palette['bg'])
+        glow = Image.new('L', (width, height), 0)
+        radius = 190
+        ImageDraw.Draw(glow).ellipse(
+            (width // 2 - radius, self.LOGO_Y - radius * 0.8, width // 2 + radius, self.LOGO_Y + radius * 0.8),
+            fill=int(255 * (0.10 if palette['light'] else 0.18)))
+        glow = glow.filter(ImageFilter.GaussianBlur(70))
+        image.paste(Image.new('RGB', (width, height), palette['glow']), (0, 0), glow)
+
+        # Disco tras el logotipo (dibujado a 4x para bordes suaves)
+        scale = 4
+        disc_r = self.LOGO_SIZE // 2 + 6
+        size = (disc_r * 2 + 4) * scale
+        disc = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+        ImageDraw.Draw(disc).ellipse((2 * scale, 2 * scale, size - 2 * scale, size - 2 * scale),
+                                     fill=palette['disc'], outline=palette['disc_ring'], width=scale * 2)
+        disc = disc.resize((size // scale, size // scale), Image.Resampling.LANCZOS)
+        image.paste(disc, (width // 2 - disc.width // 2, self.LOGO_Y - disc.height // 2), disc)
+        self.disc_radius = disc_r
+
+        self.background_photo = ImageTk.PhotoImage(image, master=self.splash)
+        self.canvas.create_image(0, 0, image=self.background_photo, anchor='nw')
+
     def create_border_glow(self):
-        """Add restrained esports-style framing and accent lines."""
+        """Borde fino del color del tema."""
         self.canvas.create_rectangle(
-            1, 1, self.splash_width - 1, self.splash_height - 1,
-            outline='#26364e', width=1, fill=''
+            0, 0, self.splash_width - 1, self.splash_height - 1,
+            outline=self.palette['border'], width=1, fill=''
         )
-        self.canvas.create_rectangle(
-            1, 1, self.splash_width - 1, 4,
-            fill='#4f8cff', outline=''
-        )
-        self.canvas.create_rectangle(
-            24, 24, self.splash_width - 24, self.splash_height - 24,
-            outline='#1d2b40', width=1, fill=''
-        )
-        self.canvas.create_line(24, 24, 72, 24, fill='#55d6ff', width=2)
-        self.canvas.create_line(24, 24, 24, 72, fill='#55d6ff', width=2)
-        self.canvas.create_line(
-            self.splash_width - 24, self.splash_height - 24,
-            self.splash_width - 72, self.splash_height - 24,
-            fill='#7568ff', width=2
-        )
-    
+
     def setup_main_content(self):
         """Configurar el contenido principal del splash"""
-        # Logo animado
         self.setup_animated_logo()
-        
-        # Título con efecto
         self.create_title()
-        
-        # Subtítulo
         self.create_subtitle()
-        
-        # Barra de progreso moderna
         self.create_modern_progress_bar()
-        
-        # Estado y versión
         self.create_status_area()
-        
-        # Partículas decorativas
         self.create_decorative_particles()
-    
+
     def setup_animated_logo(self):
-        """Configurar logo con animación"""
+        """Logotipo recortado a su contorno, con fotogramas de aparición."""
+        self.logo_frames = []
         try:
             logo_path = resource_path("logo.png")
-            
-            if os.path.exists(logo_path):
-                logo_image = Image.open(logo_path).convert('RGBA')
-                logo_image.thumbnail((76, 76), Image.Resampling.LANCZOS)
-                self.logo_photo = ImageTk.PhotoImage(logo_image)
-                
-                self.logo_id = self.canvas.create_image(
-                    self.splash_width // 2, 82, image=self.logo_photo, anchor='center'
-                )
-            else:
-                self.logo_id = self.canvas.create_text(
-                    self.splash_width // 2, 82, text="◆", font=('Segoe UI', 56, 'bold'),
-                    fill='#55d6ff', anchor='center'
-                )
+            logo_image = Image.open(logo_path).convert('RGBA')
+            bbox = logo_image.getchannel('A').getbbox()
+            if bbox:
+                logo_image = logo_image.crop(bbox)
+            logo_image.thumbnail((self.LOGO_SIZE - 26, self.LOGO_SIZE - 26), Image.Resampling.LANCZOS)
+            alpha = logo_image.getchannel('A')
+            for step in range(1, 9):
+                frame = logo_image.copy()
+                frame.putalpha(alpha.point(lambda v, f=step / 8: int(v * f)))
+                self.logo_frames.append(ImageTk.PhotoImage(frame, master=self.splash))
+            self.logo_photo = self.logo_frames[-1]
+            self.logo_id = self.canvas.create_image(
+                self.splash_width // 2, self.LOGO_Y + 10, image=self.logo_frames[0], anchor='center'
+            )
         except Exception:
             self.logo_id = self.canvas.create_text(
-                self.splash_width // 2, 82, text="◆", font=('Segoe UI', 56, 'bold'),
-                fill='#55d6ff', anchor='center'
+                self.splash_width // 2, self.LOGO_Y + 10, text="◆", font=(self.font_family, 48, 'bold'),
+                fill=self.palette['accent'], anchor='center'
             )
-    
+
     def create_title(self):
-        """Crear título con diseño moderno"""
+        """Nombre de la aplicación y lema."""
         self.title_id = self.canvas.create_text(
-            self.splash_width // 2, 169, text="AVILON",
-            font=('Segoe UI', 34, 'bold'),
-            fill='#4b607a', anchor='center'
+            self.splash_width // 2, self.TITLE_Y, text="AVILON",
+            font=(self.font_family, 30, 'bold'),
+            fill=self.palette['bg'], anchor='center'
         )
-        self.canvas.create_text(
-            self.splash_width // 2, 211,
+        self.tagline_id = self.canvas.create_text(
+            self.splash_width // 2, self.TAGLINE_Y,
             text=self.get_splash_text('splash_tagline'),
-            font=('Segoe UI', 8, 'bold'),
-            fill='#7790ad', anchor='center'
+            font=(self.font_family, 8, 'bold'),
+            fill=self.palette['bg'], anchor='center'
         )
-    
+
     def create_subtitle(self):
-        """Crear subtítulo elegante"""
+        """Subtítulo."""
         subtitle_text = self.get_splash_text('splash_subtitle')
         self.subtitle_id = self.canvas.create_text(
-            self.splash_width // 2, 242, text=subtitle_text,
-            font=('Segoe UI', 12),
-            fill='#b7c5d8', anchor='center'
+            self.splash_width // 2, self.SUBTITLE_Y, text=subtitle_text,
+            font=(self.font_family, 11),
+            fill=self.palette['bg'], anchor='center'
         )
-    
+
     def create_modern_progress_bar(self):
-        """Crear barra de progreso moderna"""
-        progress_y = 300
-        progress_x1 = 88
-        progress_x2 = self.splash_width - 88
-        progress_h = 7
-        
-        self.progress_bg = self.canvas.create_rectangle(
-            progress_x1, progress_y, progress_x2, progress_y + progress_h,
-            fill='#172337', outline='#2c405d', width=1
+        """Pista fina y redondeada; el relleno se dibuja en update_progress."""
+        progress_x1 = 150
+        progress_x2 = self.splash_width - 150
+        progress_h = 4
+
+        self.progress_bg = self.canvas.create_line(
+            progress_x1 + progress_h / 2, self.PROGRESS_Y + progress_h / 2,
+            progress_x2 - progress_h / 2, self.PROGRESS_Y + progress_h / 2,
+            fill=self.palette['track'], width=progress_h, capstyle='round'
         )
-        
+
         self.progress_value = 0
+        self.progress_shown = 0.0
         self.progress_items = []
         self.progress_x1 = progress_x1
         self.progress_x2 = progress_x2
-        self.progress_y = progress_y
+        self.progress_y = self.PROGRESS_Y
         self.progress_h = progress_h
-    
+
     def create_status_area(self):
-        """Crear área de estado y versión"""
+        """Estado a la izquierda y porcentaje a la derecha, bajo la barra; versión al pie."""
         status_text = self.get_splash_text('splash_initializing')
         self.status_id = self.canvas.create_text(
-            self.splash_width // 2, 329, text=status_text,
-            font=('Segoe UI', 10),
-            fill='#c5d3e5', anchor='center'
+            self.progress_x1, self.STATUS_Y, text=status_text,
+            font=(self.font_family, 9),
+            fill=self.palette['secondary'], anchor='w'
         )
         self.progress_percent_id = self.canvas.create_text(
-            self.splash_width // 2, 360, text='0%',
-            font=('Segoe UI', 10, 'bold'),
-            fill='#55d6ff', anchor='center'
+            self.progress_x2, self.STATUS_Y, text='0%',
+            font=(self.font_family, 9, 'bold'),
+            fill=self.palette['accent'], anchor='e'
         )
-        
+        self.fit_status_text()
+
         version_text = self.get_splash_text('splash_version')
         self.version_id = self.canvas.create_text(
-            self.splash_width // 2, 397, text=version_text,
-            font=('Segoe UI', 8),
-            fill='#71839d', anchor='center'
+            self.splash_width // 2, self.VERSION_Y, text=version_text,
+            font=(self.font_family, 8),
+            fill=self.palette['muted'], anchor='center'
         )
-    
+
+    def fit_status_text(self):
+        """Si el estado no cabe junto al porcentaje, centrarlo bajo la barra (porcentaje oculto no: se mueve)."""
+        status_box = self.canvas.bbox(self.status_id)
+        percent_box = self.canvas.bbox(self.progress_percent_id)
+        if status_box and percent_box and status_box[2] > percent_box[0] - 12:
+            self.canvas.itemconfig(self.status_id, anchor='center')
+            self.canvas.coords(self.status_id, self.splash_width // 2, self.STATUS_Y + 18)
+            self.canvas.itemconfig(self.progress_percent_id, anchor='center')
+            self.canvas.coords(self.progress_percent_id, self.splash_width // 2, self.STATUS_Y)
+        else:
+            self.canvas.itemconfig(self.status_id, anchor='w')
+            self.canvas.coords(self.status_id, self.progress_x1, self.STATUS_Y)
+            self.canvas.itemconfig(self.progress_percent_id, anchor='e')
+            self.canvas.coords(self.progress_percent_id, self.progress_x2, self.STATUS_Y)
+
     def create_decorative_particles(self):
-        """Crear partículas decorativas sutiles"""
+        """Sin partículas: diseño limpio."""
         self.particles = []
-        import random
-        
-        for _ in range(12):
-            x = random.randint(40, self.splash_width - 40)
-            y = random.randint(40, self.splash_height - 40)
-            size = random.randint(1, 2)
-            
-            particle = self.canvas.create_oval(
-                x, y, x+size, y+size,
-                fill='#55d6ff', outline=''
-            )
-            self.particles.append(particle)
-    
+
     def start_entrance_animation(self):
         """Iniciar animaciones de entrada"""
         self.animate_logo_entrance()
         self.animate_title_fade_in()
-        self.animate_particles()
 
     def schedule_after(self, delay, callback):
         """Programar una tarea del splash que se pueda cancelar antes de destruirlo."""
@@ -958,90 +998,93 @@ class SplashScreen:
         return after_id
     
     def animate_logo_entrance(self):
-        """Animar entrada del logo elegante"""
+        """El logotipo aparece y sube 10 px suavemente."""
         if self.animation_active and self.logo_animation_step < 25:
-            progress = self.logo_animation_step / 25
-            logo_y = 82 + int(20 * progress)
-            self.canvas.coords(self.logo_id, self.splash_width // 2, logo_y)
+            progress = self.logo_animation_step / 24
+            eased = 1 - (1 - progress) ** 3
+            self.canvas.coords(self.logo_id, self.splash_width // 2, self.LOGO_Y + 10 - 10 * eased)
+            if self.logo_frames:
+                index = min(len(self.logo_frames) - 1, int(eased * len(self.logo_frames)))
+                self.canvas.itemconfig(self.logo_id, image=self.logo_frames[index])
             self.logo_animation_step += 1
             self.schedule_after(40, self.animate_logo_entrance)
-    
+
     def animate_title_fade_in(self):
-        """Animar fade in del título elegante"""
+        """Los textos aparecen desde el color del fondo."""
         if self.animation_active and self.title_alpha < 255:
             self.title_alpha = min(255, self.title_alpha + 18)
-            red = 75 + int((245 - 75) * self.title_alpha / 255)
-            green = 96 + int((248 - 96) * self.title_alpha / 255)
-            blue = 122 + int((255 - 122) * self.title_alpha / 255)
-            self.canvas.itemconfig(
-                self.title_id, fill=f'#{red:02x}{green:02x}{blue:02x}'
-            )
+            alpha = self.title_alpha / 255
+            bg = self.palette['bg']
+            self.canvas.itemconfig(self.title_id, fill=self.blend(self.palette['text'], bg, alpha))
+            self.canvas.itemconfig(self.tagline_id, fill=self.blend(self.palette['accent'], bg, alpha))
+            self.canvas.itemconfig(self.subtitle_id, fill=self.blend(self.palette['secondary'], bg, alpha))
             self.schedule_after(80, self.animate_title_fade_in)
-    
-    def animate_particles(self):
-        """Animar partículas flotantes sutiles"""
-        if not self.animation_active:
-            return
-            
-        import random
-        
-        for particle in self.particles:
-            coords = self.canvas.coords(particle)
-            if len(coords) >= 4:
-                dx = random.uniform(-0.3, 0.3)
-                dy = random.uniform(-0.3, 0.3)
-                self.canvas.move(particle, dx, dy)
-                
-                if random.random() < 0.08:
-                    colors = ['#55d6ff', '#4f8cff', '#7568ff']
-                    new_color = random.choice(colors)
-                    self.canvas.itemconfig(particle, fill=new_color)
-        
-        self.schedule_after(120, self.animate_particles)
-    
+
     def setup_progress_style(self):
         """Configurar el estilo de la barra de progreso"""
         style = ttk.Style()
         style.theme_use('clam')
-        
-        # Colores modernos para la barra
+
         style.configure(
             "Modern.TProgressbar",
-            background='#55d6ff',
-            troughcolor='#172337',
+            background=self.palette['accent'],
+            troughcolor=self.palette['track'],
             borderwidth=0,
-            lightcolor='#55d6ff',
-            darkcolor='#7568ff',
+            lightcolor=self.palette['accent'],
+            darkcolor=self.palette['accent_end'],
             relief='flat'
         )
-    
+
     def update_progress(self, value, status_text):
         """Actualizar la barra de progreso y el texto de estado"""
         self.progress_value = value
-        progress_width = int((value / 100) * (self.progress_x2 - self.progress_x1))
-        
+        self.canvas.itemconfig(self.status_id, text=status_text)
+        self.canvas.itemconfig(self.progress_percent_id, text=f'{value}%')
+        self.fit_status_text()
+        self.animate_progress_fill()
+        self.animate_status_pulse()
+        self.splash.update_idletasks()
+
+    def draw_progress_fill(self, value):
         for item in self.progress_items:
             self.canvas.delete(item)
         self.progress_items.clear()
-        if value > 0:
-            fill = self.canvas.create_rectangle(
-                self.progress_x1, self.progress_y,
-                self.progress_x1 + progress_width, self.progress_y + self.progress_h,
-                fill='#55d6ff', outline=''
-            )
-            self.progress_items.append(fill)
-        
-        self.canvas.itemconfig(self.status_id, text=status_text)
-        self.canvas.itemconfig(self.progress_percent_id, text=f'{value}%')
-        self.animate_status_pulse()
-        self.splash.update_idletasks()
-    
+        if value <= 0:
+            return
+        h = self.progress_h
+        width = (self.progress_x2 - self.progress_x1) * value / 100
+        x1 = self.progress_x1 + h / 2
+        x2 = max(x1 + 0.5, self.progress_x1 + width - h / 2)
+        y = self.progress_y + h / 2
+        self.progress_items.append(self.canvas.create_line(
+            x1, y, x2, y, fill=self.palette['accent'], width=h, capstyle='round'))
+
+    def animate_progress_fill(self):
+        """El relleno avanza con suavidad hasta el valor real (unos 200 ms)."""
+        target = self.progress_value
+        if getattr(self, 'progress_anim', None):
+            self.after_ids.discard(self.progress_anim)
+            try:
+                self.splash.after_cancel(self.progress_anim)
+            except tk.TclError:
+                pass
+        start = self.progress_shown
+        steps = 10
+
+        def step(i=1):
+            self.progress_shown = start + (target - start) * (1 - (1 - i / steps) ** 2)
+            self.draw_progress_fill(self.progress_shown)
+            self.progress_anim = self.schedule_after(20, lambda: step(i + 1)) if i < steps else None
+
+        self.progress_anim = None
+        step()
+
     def animate_status_pulse(self):
-        """Animar pulsación sutil del texto de estado"""
-        colors = ['#c5d3e5', '#ffffff', '#c5d3e5']
+        """Pulsación sutil del texto de estado"""
+        colors = [self.palette['secondary'], self.palette['text'], self.palette['secondary']]
         for i, color in enumerate(colors):
             self.schedule_after(i * 80, lambda c=color: self.canvas.itemconfig(self.status_id, fill=c))
-    
+
     def simulate_loading(self):
         """Simular proceso de carga con efectos visuales mejorados"""
         self.loading_steps = [
@@ -1077,33 +1120,31 @@ class SplashScreen:
             self.schedule_after(800, self.start_exit_animation)
     
     def create_loading_effect(self):
-        """Crear efecto visual durante la carga"""
-        # Crear ondas de energía desde el logo
-        for i in range(3):
-            self.schedule_after(i * 100, self.create_energy_wave)
-    
+        """Un anillo discreto que se expande desde el disco del logotipo."""
+        self.create_energy_wave()
+
     def create_energy_wave(self):
-        """Crear onda de energía elegante"""
+        """Anillo que se desvanece en el fondo."""
         center_x = self.splash_width // 2
-        center_y = 102
-        wave = self.canvas.create_oval(
-            center_x - 5, center_y - 5, center_x + 5, center_y + 5,
-            outline='#55d6ff', width=2, fill=''
-        )
-        
-        def expand_wave(size=0):
-            if size < 60:
-                new_size = size + 4
-                self.canvas.coords(wave, 
-                                 self.splash_width // 2 - new_size, 102 - new_size,
-                                 self.splash_width // 2 + new_size, 102 + new_size)
-                
-                self.schedule_after(40, lambda: expand_wave(new_size))
+        center_y = self.LOGO_Y
+        base = self.disc_radius
+        wave = self.canvas.create_oval(0, 0, 0, 0, outline=self.palette['accent'], width=1.5, fill='')
+        self.canvas.tag_lower(wave, self.logo_id)
+        steps = 16
+
+        def expand_wave(i=0):
+            if i <= steps:
+                t = i / steps
+                r = base + 26 * (1 - (1 - t) ** 2)
+                self.canvas.coords(wave, center_x - r, center_y - r, center_x + r, center_y + r)
+                self.canvas.itemconfig(wave, outline=self.blend(self.palette['accent'], self.palette['bg'],
+                                                                0.7 * (1 - t)))
+                self.schedule_after(40, lambda: expand_wave(i + 1))
             else:
                 self.canvas.delete(wave)
-        
+
         expand_wave()
-    
+
     def start_exit_animation(self):
         """Iniciar animación de salida"""
         self.exit_alpha = 255
@@ -1182,6 +1223,72 @@ class SplashScreen:
         
         fade_in()
         self.splash.mainloop()
+
+class GuideScrollbar(tk.Canvas):
+    """Barra de desplazamiento fina dibujada (guía de usuario): solo presentación.
+
+    Se usa como un ttk.Scrollbar: ``command`` recibe ('moveto', fracción) o
+    ('scroll', n, 'pages') y ``set(first, last)`` la actualiza.  Se oculta cuando
+    todo el contenido cabe.
+    """
+
+    def __init__(self, parent, command, track, thumb, thumb_hover, width=12):
+        super().__init__(parent, width=width, bg=track, highlightthickness=0, bd=0)
+        self.command = command
+        self._first, self._last = 0.0, 1.0
+        self._thumb, self._thumb_hover = thumb, thumb_hover
+        self._hover = False
+        self._drag_offset = None
+        self.bind('<Configure>', lambda event: self._redraw())
+        self.bind('<Enter>', lambda event: self._set_hover(True))
+        self.bind('<Leave>', lambda event: self._set_hover(False))
+        self.bind('<ButtonPress-1>', self._press)
+        self.bind('<B1-Motion>', self._drag)
+        self.bind('<ButtonRelease-1>', lambda event: setattr(self, '_drag_offset', None))
+
+    def set(self, first, last):
+        self._first, self._last = float(first), float(last)
+        self._redraw()
+
+    def _set_hover(self, hover):
+        self._hover = hover
+        self._redraw()
+
+    def _thumb_span(self):
+        height = max(1, self.winfo_height())
+        top = self._first * height
+        bottom = max(top + 28, self._last * height)
+        return top, min(height, bottom)
+
+    def _redraw(self):
+        try:
+            self.delete('all')
+        except tk.TclError:
+            return
+        if self._last - self._first >= 0.999:
+            return
+        top, bottom = self._thumb_span()
+        width = int(self.cget('width'))
+        stroke = 6 if self._hover or self._drag_offset is not None else 4
+        x = width / 2
+        self.create_line(x, top + stroke, x, bottom - stroke, width=stroke, capstyle=tk.ROUND,
+                         fill=self._thumb_hover if self._hover else self._thumb)
+
+    def _press(self, event):
+        top, bottom = self._thumb_span()
+        if top <= event.y <= bottom:
+            self._drag_offset = event.y - top
+        else:
+            self._drag_offset = None
+            if self.command:
+                self.command('scroll', -1 if event.y < top else 1, 'pages')
+
+    def _drag(self, event):
+        if self._drag_offset is None or not self.command:
+            return
+        height = max(1, self.winfo_height())
+        self.command('moveto', max(0.0, (event.y - self._drag_offset) / height))
+
 
 class AvalonGameManager:
     def __init__(self, root, available_update=None, cloud=None, on_logout=None):
@@ -1341,6 +1448,7 @@ class AvalonGameManager:
         self.update_account_chip()
         if self.cloud.logged_in:
             self.root.after(400, self.start_cloud_pull)
+            self.root.after(600, self._request_profile_media)
         self.start_periodic_sync()
 
     # -- Sincronización periódica -------------------------------------------------
@@ -1614,6 +1722,7 @@ class AvalonGameManager:
         self.switch_library(self._session_account())
         self.update_account_chip()
         self.start_cloud_pull()
+        self._request_profile_media()
 
     def sync_now(self):
         if self.cloud and self.cloud.logged_in:
@@ -2198,9 +2307,14 @@ class AvalonGameManager:
 • Los favoritos siempre permanecen visibles
 • Filtros: "Todos" y "Favoritos"''',
                 'guide_features_themes_title': '🎨 Temas y Personalización:',
-                'guide_features_themes_content': '''• 5 temas disponibles: Pizarra, Oscuro, Claro, Azul, Verde
+                'guide_features_themes_content': '''• 10 temas disponibles: Pizarra, Oscuro, Claro, Azul, Verde, Cyberpunk, Gaming RGB, Retro Arcade, Gaming Nocturno, Esports
 • Idiomas múltiples soportados
 • Configuración guardada automáticamente''',
+                'guide_features_main_content': '''• Biblioteca de juegos con portada, descripción y fecha de adición
+• Al abrir un juego: su mapa (imagen o página web) y su lista de objetivos
+• Filtros "Todos", "Favoritos" y "Recientes", y búsqueda por nombre
+• Exportación e importación de juegos en archivos ZIP
+• Cuenta opcional para sincronizar tu biblioteca en la nube''',
                 'guide_features_startup_title': '🚀 Inicio Automático:',
                 'guide_features_startup_content': '''• Configurable desde Configuración
 • Inicia con el sistema si está habilitado
@@ -2289,6 +2403,7 @@ class AvalonGameManager:
                 'search_label': 'Buscar',
                 'clear_search_label': 'Limpiar búsqueda',
                 'refresh_label': 'Actualizar',
+                'help_label': 'Guía de usuario',
                 'favorites_label': 'Favoritos',
                 'reset': 'Restablecer predeterminados',
                 'capture_keybind': 'Presiona la combinación de teclas...',
@@ -2472,9 +2587,14 @@ class AvalonGameManager:
 • Favorites always remain visible
 • Filters: "All" and "Favorites"''',
                 'guide_features_themes_title': '🎨 Themes and Customization:',
-                'guide_features_themes_content': '''• 5 available themes: Slate, Dark, Light, Blue, Green
+                'guide_features_themes_content': '''• 10 available themes: Slate, Dark, Light, Blue, Green, Cyberpunk, Gaming RGB, Retro Arcade, Midnight Gaming, Esports
 • Multiple language support
 • Settings saved automatically''',
+                'guide_features_main_content': '''• Game library with cover, description and date added
+• When you open a game: its map (image or web page) and its list of objectives
+• "All", "Favorites" and "Recent" filters, plus search by name
+• Export and import games as ZIP files
+• Optional account to sync your library to the cloud''',
                 'guide_features_startup_title': '🚀 Auto Start:',
                 'guide_features_startup_content': '''• Configurable from Settings
 • Starts with the system if enabled
@@ -2563,6 +2683,7 @@ class AvalonGameManager:
                 'search_label': 'Search',
                 'clear_search_label': 'Clear search',
                 'refresh_label': 'Refresh',
+                'help_label': 'User guide',
                 'favorites_label': 'Favorites',
                 'reset': 'Reset to defaults',
                 'capture_keybind': 'Press the key combination...',
@@ -2747,9 +2868,14 @@ class AvalonGameManager:
 • Les favoris restent toujours visibles
 • Filtres: "Tous" et "Favoris"''',
                 'guide_features_themes_title': '🎨 Thèmes et Personnalisation:',
-                'guide_features_themes_content': '''• 5 thèmes disponibles: Ardoise, Sombre, Clair, Bleu, Vert
+                'guide_features_themes_content': '''• 10 thèmes disponibles: Ardoise, Sombre, Clair, Bleu, Vert, Cyberpunk, Gaming RGB, Rétro Arcade, Gaming de Minuit, Esports
 • Support de plusieurs langues
 • Paramètres enregistrés automatiquement''',
+                'guide_features_main_content': '''• Bibliothèque de jeux avec jaquette, description et date d\'ajout
+• À l\'ouverture d\'un jeu : sa carte (image ou page web) et sa liste d\'objectifs
+• Filtres "Tous", "Favoris" et "Récents", et recherche par nom
+• Exportation et importation de jeux dans des fichiers ZIP
+• Compte facultatif pour synchroniser votre bibliothèque dans le cloud''',
                 'guide_features_startup_title': '🚀 Démarrage Automatique:',
                 'guide_features_startup_content': '''• Configurable depuis les Paramètres
 • Démarre avec le système si activé
@@ -2839,6 +2965,7 @@ class AvalonGameManager:
                 'search_label': 'Rechercher',
                 'clear_search_label': 'Effacer la recherche',
                 'refresh_label': 'Actualiser',
+                'help_label': 'Guide utilisateur',
                 'favorites_label': 'Favoris',
                 'reset': 'Réinitialiser par défaut',
                 'capture_keybind': 'Appuyez sur la combinaison de touches...',
@@ -3023,9 +3150,14 @@ class AvalonGameManager:
 • Favoriten bleiben immer sichtbar
 • Filter: "Alle" und "Favoriten"''',
                 'guide_features_themes_title': '🎨 Themen und Anpassung:',
-                'guide_features_themes_content': '''• 5 verfügbare Themen: Schiefer, Dunkel, Hell, Blau, Grün
+                'guide_features_themes_content': '''• 10 verfügbare Themen: Schiefer, Dunkel, Hell, Blau, Grün, Cyberpunk, Gaming RGB, Retro Arcade, Mitternacht Gaming, Esports
 • Unterstützung mehrerer Sprachen
 • Einstellungen werden automatisch gespeichert''',
+                'guide_features_main_content': '''• Spielebibliothek mit Cover, Beschreibung und Hinzufügedatum
+• Beim Öffnen eines Spiels: seine Karte (Bild oder Webseite) und seine Zielliste
+• Filter "Alle", "Favoriten" und "Zuletzt" sowie Suche nach Namen
+• Export und Import von Spielen als ZIP-Dateien
+• Optionales Konto, um Ihre Bibliothek in der Cloud zu synchronisieren''',
                 'guide_features_startup_title': '🚀 Automatischer Start:',
                 'guide_features_startup_content': '''• Konfigurierbar aus den Einstellungen
 • Startet mit dem System, wenn aktiviert
@@ -3115,6 +3247,7 @@ class AvalonGameManager:
                 'search_label': 'Suchen',
                 'clear_search_label': 'Suche löschen',
                 'refresh_label': 'Aktualisieren',
+                'help_label': 'Benutzerhandbuch',
                 'favorites_label': 'Favoriten',
                 'reset': 'Auf Standard zurücksetzen',
                 'capture_keybind': 'Drücken Sie die Tastenkombination...',
@@ -3299,9 +3432,14 @@ class AvalonGameManager:
 • I preferiti rimangono sempre visibili
 • Filtri: "Tutti" e "Preferiti"''',
                 'guide_features_themes_title': '🎨 Temi e Personalizzazione:',
-                'guide_features_themes_content': '''• 5 temi disponibili: Lavagna, Scuro, Chiaro, Blu, Verde
+                'guide_features_themes_content': '''• 10 temi disponibili: Lavagna, Scuro, Chiaro, Blu, Verde, Cyberpunk, Gaming RGB, Retro Arcade, Gaming Notturno, Esports
 • Supporto per più lingue
 • Impostazioni salvate automaticamente''',
+                'guide_features_main_content': '''• Libreria di giochi con copertina, descrizione e data di aggiunta
+• Aprendo un gioco: la sua mappa (immagine o pagina web) e la sua lista di obiettivi
+• Filtri "Tutti", "Preferiti" e "Recenti", e ricerca per nome
+• Esportazione e importazione dei giochi in file ZIP
+• Account facoltativo per sincronizzare la tua libreria nel cloud''',
                 'guide_features_startup_title': '🚀 Avvio Automatico:',
                 'guide_features_startup_content': '''• Configurabile dalle Impostazioni
 • Si avvia con il sistema se abilitato
@@ -3390,6 +3528,7 @@ class AvalonGameManager:
                 'search_label': 'Ricerca',
                 'clear_search_label': 'Cancella ricerca',
                 'refresh_label': 'Aggiorna',
+                'help_label': 'Guida utente',
                 'favorites_label': 'Preferiti',
                 'reset': 'Ripristina impostazioni predefinite',
                 'capture_keybind': 'Premi la combinazione di tasti...',
@@ -3574,9 +3713,14 @@ class AvalonGameManager:
 • Favoritos sempre permanecem visíveis
 • Filtros: "Todos" e "Favoritos"''',
                 'guide_features_themes_title': '🎨 Temas e Personalização:',
-                'guide_features_themes_content': '''• 5 temas disponíveis: Lousa, Escuro, Claro, Azul, Verde
+                'guide_features_themes_content': '''• 10 temas disponíveis: Ardósia, Escuro, Claro, Azul, Verde, Cyberpunk, Gaming RGB, Retro Arcade, Gaming Noturno, Esports
 • Suporte para múltiplos idiomas
 • Configurações salvas automaticamente''',
+                'guide_features_main_content': '''• Biblioteca de jogos com capa, descrição e data de adição
+• Ao abrir um jogo: o seu mapa (imagem ou página web) e a sua lista de objetivos
+• Filtros "Todos", "Favoritos" e "Recentes", e pesquisa por nome
+• Exportação e importação de jogos em arquivos ZIP
+• Conta opcional para sincronizar sua biblioteca na nuvem''',
                 'guide_features_startup_title': '🚀 Inicialização Automática:',
                 'guide_features_startup_content': '''• Configurável nas Configurações
 • Inicia com o sistema se habilitado
@@ -3665,6 +3809,7 @@ class AvalonGameManager:
                 'search_label': 'Pesquisar',
                 'clear_search_label': 'Limpar pesquisa',
                 'refresh_label': 'Atualizar',
+                'help_label': 'Guia do usuário',
                 'favorites_label': 'Favoritos',
                 'reset': 'Redefinir padrões',
                 'capture_keybind': 'Pressione a combinação de teclas...',
@@ -3849,9 +3994,14 @@ class AvalonGameManager:
 • Favorieten blijven altijd zichtbaar
 • Filters: "Alle" en "Favorieten"''',
                 'guide_features_themes_title': '🎨 Thema\'s en Aanpassing:',
-                'guide_features_themes_content': '''• 5 beschikbare thema\'s: Lei, Donker, Licht, Blauw, Groen
+                'guide_features_themes_content': '''• 10 beschikbare thema\'s: Lei, Donker, Licht, Blauw, Groen, Cyberpunk, Gaming RGB, Retro Arcade, Middernacht Gaming, Esports
 • Ondersteuning voor meerdere talen
 • Instellingen automatisch opgeslagen''',
+                'guide_features_main_content': '''• Spellenbibliotheek met omslag, beschrijving en datum van toevoeging
+• Bij het openen van een spel: de kaart (afbeelding of webpagina) en de lijst met doelstellingen
+• Filters "Alle", "Favorieten" en "Recent", plus zoeken op naam
+• Spellen exporteren en importeren als ZIP-bestanden
+• Optioneel account om je bibliotheek in de cloud te synchroniseren''',
                 'guide_features_startup_title': '🚀 Automatisch Starten:',
                 'guide_features_startup_content': '''• Configureerbaar vanuit Instellingen
 • Start met het systeem als ingeschakeld
@@ -3940,6 +4090,7 @@ class AvalonGameManager:
                 'search_label': 'Zoeken',
                 'clear_search_label': 'Zoekterm wissen',
                 'refresh_label': 'Vernieuwen',
+                'help_label': 'Gebruikershandleiding',
                 'favorites_label': 'Favorieten',
                 'reset': 'Standaardinstellingen herstellen',
                 'capture_keybind': 'Druk op de toetscombinatie...',
@@ -4124,9 +4275,14 @@ class AvalonGameManager:
 • Избранные всегда остаются видимыми
 • Фильтры: "Все" и "Избранные"''',
                 'guide_features_themes_title': '🎨 Темы и Настройка:',
-                'guide_features_themes_content': '''• 5 доступных тем: Сланец, Темная, Светлая, Синяя, Зеленая
+                'guide_features_themes_content': '''• 10 доступных тем: Сланец, Тёмная, Светлая, Синяя, Зелёная, Киберпанк, Gaming RGB, Ретро Аркада, Полуночный Гейминг, Киберспорт
 • Поддержка нескольких языков
 • Параметры сохраняются автоматически''',
+                'guide_features_main_content': '''• Библиотека игр с обложкой, описанием и датой добавления
+• При открытии игры: её карта (изображение или веб-страница) и список целей
+• Фильтры "Все", "Избранные" и "Недавние", а также поиск по названию
+• Экспорт и импорт игр в ZIP-файлах
+• Необязательная учётная запись для синхронизации библиотеки в облаке''',
                 'guide_features_startup_title': '🚀 Автоматический Запуск:',
                 'guide_features_startup_content': '''• Настраивается из Параметров
 • Запускается вместе с системой, если включено
@@ -4215,6 +4371,7 @@ class AvalonGameManager:
                 'search_label': 'Поиск',
                 'clear_search_label': 'Очистить поиск',
                 'refresh_label': 'Обновить',
+                'help_label': 'Руководство пользователя',
                 'favorites_label': 'Избранное',
                 'reset': 'Восстановить по умолчанию',
                 'capture_keybind': 'Нажмите комбинацию клавиш...',
@@ -4399,9 +4556,14 @@ class AvalonGameManager:
 • お気に入りは常に表示されたままです
 • フィルタ: 「すべて」と「お気に入り」''',
                 'guide_features_themes_title': '🎨 テーマとカスタマイズ:',
-                'guide_features_themes_content': '''• 5つの利用可能なテーマ: スレート、ダーク、ライト、ブルー、グリーン
+                'guide_features_themes_content': '''• 10種類の利用可能なテーマ: スレート、ダーク、ライト、ブルー、グリーン、サイバーパンク、ゲーミングRGB、レトロアーケード、ミッドナイトゲーミング、eスポーツ
 • 複数言語サポート
 • 設定は自動的に保存されます''',
+                'guide_features_main_content': '''• カバー画像、説明、追加日を備えたゲームライブラリ
+• ゲームを開くと: マップ（画像またはWebページ）と目的リストを表示
+• フィルタ: 「すべて」「お気に入り」「最近」と名前検索
+• ZIPファイルによるゲームのエクスポートとインポート
+• ライブラリをクラウドで同期できるアカウント（任意）''',
                 'guide_features_startup_title': '🚀 自動起動:',
                 'guide_features_startup_content': '''• 設定から設定可能
 • 有効な場合、システム起動時に開始します
@@ -4490,6 +4652,7 @@ class AvalonGameManager:
                 'search_label': '検索',
                 'clear_search_label': '検索をクリア',
                 'refresh_label': '更新',
+                'help_label': 'ユーザーガイド',
                 'favorites_label': 'お気に入り',
                 'reset': 'デフォルトにリセット',
                 'capture_keybind': 'キーの組み合わせを押してください...',
@@ -4674,9 +4837,14 @@ class AvalonGameManager:
 • 收藏夹始终保持可见
 • 筛选: "全部"和"收藏夹"''',
                 'guide_features_themes_title': '🎨 主题和自定义:',
-                'guide_features_themes_content': '''• 5 个可用主题: 板岩、深色、浅色、蓝色、绿色
+                'guide_features_themes_content': '''• 10 个可用主题: 板岩、深色、浅色、蓝色、绿色、赛博朋克、游戏RGB、复古街机、午夜游戏、电子竞技
 • 支持多种语言
 • 设置自动保存''',
+                'guide_features_main_content': '''• 带封面、描述和添加日期的游戏库
+• 打开游戏后: 查看其地图（图片或网页）和目标列表
+• 筛选: "全部"、"收藏夹"和"最近"，以及按名称搜索
+• 以 ZIP 文件导出和导入游戏
+• 可选账户，用于将游戏库同步到云端''',
                 'guide_features_startup_title': '🚀 自动启动:',
                 'guide_features_startup_content': '''• 可从设置配置
 • 如果启用，将随系统启动
@@ -4765,6 +4933,7 @@ class AvalonGameManager:
                 'search_label': '搜索',
                 'clear_search_label': '清除搜索',
                 'refresh_label': '刷新',
+                'help_label': '用户指南',
                 'favorites_label': '收藏夹',
                 'reset': '恢复默认值',
                 'capture_keybind': '按下键盘组合...',
@@ -5763,71 +5932,265 @@ class AvalonGameManager:
         except Exception as e:
             messagebox.showerror(self.get_text('error'), f"No se pudo abrir la página: {e}")
     
+    # --- Presentación de la ventana de exportación (solo aspecto visual) ---------
+    EXPORT_COVER_SIZE = (140, 128)
+
+    @staticmethod
+    def _export_luminance(color):
+        value = color.lstrip('#')
+        channels = []
+        for i in (0, 2, 4):
+            c = int(value[i:i + 2], 16) / 255
+            channels.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+    def _export_contrast(self, first, second):
+        a, b = self._export_luminance(first), self._export_luminance(second)
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+    def _export_palette(self):
+        """Colores de la ventana de exportación derivados del tema activo."""
+        colors = self.colors
+        base = colors.get('bg_dark', '#1a1a1a')
+        text = colors.get('text_primary', colors.get('text', '#ffffff'))
+        muted = colors.get('text_muted', text)
+        accent = colors.get('accent', text)
+        light = self._search_is_light(base)
+        if light:
+            surface = colors.get('bg_light', '#ffffff')
+            surface_hover = self.blend_colors(text, surface, 0.04)
+            border = self.blend_colors(text, base, 0.16)
+            border_hover = self.blend_colors(text, base, 0.34)
+        else:
+            surface = self.blend_colors(text, base, 0.05)
+            surface_hover = self.blend_colors(text, base, 0.09)
+            border = self.blend_colors(text, base, 0.12)
+            border_hover = self.blend_colors(text, base, 0.26)
+        # Texto sobre el acento: el de mejor contraste entre claro y oscuro
+        on_accent = max(('#ffffff', '#10131a'), key=lambda ink: self._export_contrast(ink, accent))
+        # Texto secundario legible sobre las tarjetas
+        secondary = muted
+        if self._export_contrast(secondary, surface_hover) < 4.5:
+            secondary = self.blend_colors(text, muted, 0.5)
+        return {
+            'base': base,
+            'surface': surface,
+            'surface_hover': surface_hover,
+            'surface_selected': self.blend_colors(accent, surface, 0.10),
+            'tile': self.blend_colors(text, surface, 0.06),
+            'border': border,
+            'border_hover': border_hover,
+            'separator': self.blend_colors(text, base, 0.10),
+            'text': text,
+            'muted': secondary,
+            'accent': accent,
+            'accent_hover': self.blend_colors(text, accent, 0.14),
+            # Pulsado: el acento se aleja del color del texto para no perder contraste
+            'accent_pressed': self.blend_colors('#000000' if on_accent == '#ffffff' else '#ffffff', accent, 0.18),
+            'on_accent': on_accent,
+            'checkbox': self.blend_colors(text, surface, 0.45),
+            'badge': self.blend_colors(accent, base, 0.16),
+        }
+
+    def _export_rounded_photo(self, width, height, radius, fill, outline=None, outline_width=0):
+        """Rectángulo redondeado suavizado con esquinas transparentes (con caché)."""
+        def draw():
+            scale = self._SEARCH_SUPERSAMPLE
+            big = Image.new('RGBA', (width * scale, height * scale), (0, 0, 0, 0))
+            pen = ImageDraw.Draw(big)
+            box = (0, 0, width * scale - 1, height * scale - 1)
+            if outline and outline_width:
+                pen.rounded_rectangle(box, radius=radius * scale, fill=outline)
+                inset = round(outline_width * scale)
+                box = (inset, inset, width * scale - 1 - inset, height * scale - 1 - inset)
+                pen.rounded_rectangle(box, radius=max(0, radius * scale - inset), fill=fill)
+            else:
+                pen.rounded_rectangle(box, radius=radius * scale, fill=fill)
+            return big.resize((width, height), Image.Resampling.LANCZOS)
+        return self._search_photo(('export-rect', width, height, radius, fill, outline, outline_width), draw)
+
+    def _export_checkbox_photos(self, palette):
+        """Casilla sin marcar (contorno) y marcada (acento con ✓), suavizadas."""
+        size = 18
+
+        def unchecked():
+            scale = self._SEARCH_SUPERSAMPLE
+            big = Image.new('RGBA', (size * scale, size * scale), (0, 0, 0, 0))
+            pen = ImageDraw.Draw(big)
+            pen.rounded_rectangle((scale, scale, (size - 1) * scale, (size - 1) * scale),
+                                  radius=5 * scale, outline=palette['checkbox'], width=round(1.6 * scale))
+            return big.resize((size, size), Image.Resampling.LANCZOS)
+
+        def checked():
+            scale = self._SEARCH_SUPERSAMPLE
+            big = Image.new('RGBA', (size * scale, size * scale), (0, 0, 0, 0))
+            pen = ImageDraw.Draw(big)
+            pen.rounded_rectangle((scale, scale, (size - 1) * scale, (size - 1) * scale),
+                                  radius=5 * scale, fill=palette['accent'])
+            points = [(5.0 * scale, 9.4 * scale), (7.8 * scale, 12.2 * scale), (13.2 * scale, 6.4 * scale)]
+            pen.line(points, fill=palette['on_accent'], width=round(2.1 * scale), joint='curve')
+            return big.resize((size, size), Image.Resampling.LANCZOS)
+
+        return (self._search_photo(('export-check-off', palette['checkbox']), unchecked),
+                self._search_photo(('export-check-on', palette['accent'], palette['on_accent']), checked))
+
+    def _export_cover_photo(self, source, box_w=None):
+        """Portada ajustada (sin recortar) al hueco de la tarjeta, con esquinas redondeadas."""
+        box_w = box_w or self.EXPORT_COVER_SIZE[0]
+        box_h = self.EXPORT_COVER_SIZE[1]
+        image = source.copy()
+        image.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
+        scale = self._SEARCH_SUPERSAMPLE
+        mask = Image.new('L', (image.width * scale, image.height * scale), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, image.width * scale - 1, image.height * scale - 1),
+                                               radius=8 * scale, fill=255)
+        mask = mask.resize(image.size, Image.Resampling.LANCZOS)
+        alpha = Image.composite(image.getchannel('A'), Image.new('L', image.size, 0), mask)
+        image.putalpha(alpha)
+        return ImageTk.PhotoImage(image, master=self.root)
+
+    def _export_button(self, parent, text, command, kind, palette, height=38, min_width=140, font_size=10,
+                       text_padding=52):
+        """Botón redondeado (tk.Button con imagen) con estados normal, hover y pulsado."""
+        font = (self.ui_font_family, font_size, 'bold')
+        width = max(min_width, tkFont.Font(root=self.root, font=font).measure(text) + text_padding)
+        if kind == 'primary':
+            states = {
+                'normal': (palette['accent'], None),
+                'hover': (palette['accent_hover'], None),
+                'pressed': (palette['accent_pressed'], None),
+            }
+            foreground = palette['on_accent']
+        else:
+            states = {
+                'normal': (palette['surface'], palette['border']),
+                'hover': (palette['surface_hover'], palette['border_hover']),
+                'pressed': (palette['base'], palette['border_hover']),
+            }
+            foreground = palette['text']
+        images = {name: self._export_rounded_photo(width, height, min(10, height // 3), fill, outline, 1 if outline else 0)
+                  for name, (fill, outline) in states.items()}
+        button = tk.Button(parent,
+                           text=text,
+                           image=images['normal'],
+                           compound='center',
+                           fg=foreground,
+                           activeforeground=foreground,
+                           bg=palette['base'],
+                           activebackground=palette['base'],
+                           font=font,
+                           relief='flat',
+                           overrelief='flat',
+                           bd=0,
+                           highlightthickness=0,
+                           padx=0,
+                           pady=0,
+                           cursor='hand2',
+                           command=command)
+        button.export_images = images
+        pointer = {'inside': False}
+
+        def show(state):
+            try:
+                button.configure(image=images[state])
+            except tk.TclError:
+                pass
+
+        def on_enter(event):
+            pointer['inside'] = True
+            show('hover')
+
+        def on_leave(event):
+            pointer['inside'] = False
+            show('normal')
+
+        button.bind('<Enter>', on_enter, add='+')
+        button.bind('<Leave>', on_leave, add='+')
+        button.bind('<ButtonPress-1>', lambda event: show('pressed'), add='+')
+        button.bind('<ButtonRelease-1>', lambda event: show('hover' if pointer['inside'] else 'normal'), add='+')
+        return button
+
     def show_export_games_dialog(self):
         """Mostrar diálogo para seleccionar juegos a exportar con vista de grid"""
         if not self.games:
             messagebox.showinfo(self.get_text('info'), self.get_text('no_games'))
             return
-        
+
+        palette = self._export_palette()
         export_window = tk.Toplevel(self.root)
         export_window.withdraw()
         export_window.title(self.get_text('export_game_dialog_title'))
         export_window.geometry("1500x850")
-        export_window.configure(bg=self.colors['bg_dark'])
+        export_window.configure(bg=palette['base'])
         export_window.resizable(True, True)
         export_window.minsize(1000, 600)
         self.apply_window_icon(export_window)
-        
+
         export_window.transient(self.root)
         export_window.grab_set()
-        
-        main_frame = tk.Frame(export_window, bg=self.colors['bg_dark'])
+
+        main_frame = tk.Frame(export_window, bg=palette['base'])
         main_frame.pack(fill=tk.BOTH, expand=True)
-        
-        header_frame = tk.Frame(main_frame, bg=self.colors['bg_dark'])
-        header_frame.pack(fill='x', padx=0, pady=0)
-        
-        header_bg = tk.Frame(header_frame, bg=self.colors['bg_medium'], height=70)
-        header_bg.pack(fill='x')
-        header_bg.pack_propagate(False)
-        
-        title_label = tk.Label(header_bg, 
+
+        # Cabecera: título a la izquierda y contador de seleccionados a la derecha
+        header_frame = tk.Frame(main_frame, bg=palette['base'])
+        header_frame.pack(fill='x', padx=32, pady=(26, 18))
+
+        title_label = tk.Label(header_frame,
                               text=self.get_text('export_game_dialog_title'),
-                              bg=self.colors['bg_medium'],
-                              fg=self.colors['accent'],
-                              font=('Segoe UI', 16, 'bold'))
-        title_label.pack(anchor='center', pady=15)
-        
-        games_container = tk.Frame(main_frame, bg=self.colors['bg_dark'])
-        games_container.pack(fill=tk.BOTH, expand=True, padx=20, pady=10)
-        
-        canvas = tk.Canvas(games_container, bg=self.colors['bg_dark'], highlightthickness=0)
-        scrollable_frame = tk.Frame(canvas, bg=self.colors['bg_dark'])
-        
+                              bg=palette['base'],
+                              fg=palette['text'],
+                              font=(self.ui_font_family, 18, 'bold'))
+        title_label.pack(side='left', anchor='w')
+
+        counter_label = tk.Label(header_frame,
+                                 bg=palette['base'],
+                                 fg=palette['muted'],
+                                 compound='center',
+                                 bd=0,
+                                 font=(self.ui_font_family, 10, 'bold'))
+        counter_label.pack(side='right', anchor='e')
+
+        tk.Frame(main_frame, bg=palette['separator'], height=1).pack(fill='x')
+
+        # Pie con los botones (se reserva antes que la cuadrícula para que siempre quepa)
+        buttons_frame = tk.Frame(main_frame, bg=palette['base'])
+        buttons_frame.pack(fill='x', padx=0, pady=0, side='bottom')
+        tk.Frame(buttons_frame, bg=palette['separator'], height=1).pack(fill='x', side='top')
+
+        buttons_container = tk.Frame(buttons_frame, bg=palette['base'])
+        buttons_container.pack(fill='x', padx=32, pady=16)
+
+        games_container = tk.Frame(main_frame, bg=palette['base'])
+        games_container.pack(fill=tk.BOTH, expand=True, padx=22, pady=(8, 8))
+
+        canvas = tk.Canvas(games_container, bg=palette['base'], highlightthickness=0)
+        scrollable_frame = tk.Frame(canvas, bg=palette['base'])
+
         def on_frame_configure(e):
             canvas.configure(scrollregion=canvas.bbox('all'))
             canvas_width = canvas.winfo_width()
             if canvas_width > 1:
                 canvas.itemconfig(canvas_window, width=canvas_width)
-        
+
         def on_canvas_configure(e):
             canvas_width = canvas.winfo_width()
             if canvas_width > 1:
                 canvas.itemconfig(canvas_window, width=canvas_width)
-        
+
         scrollable_frame.bind('<Configure>', on_frame_configure)
         canvas.bind('<Configure>', on_canvas_configure)
         canvas_window = canvas.create_window((0, 0), window=scrollable_frame, anchor='nw')
-        
+
         scroll_active = [True]
-        
+
         def on_canvas_enter(event):
             scroll_active[0] = True
             canvas.focus_set()
-        
+
         def on_canvas_leave(event):
             scroll_active[0] = False
-        
+
         def on_mousewheel(event):
             if scroll_active[0]:
                 scrollregion = canvas.cget('scrollregion')
@@ -5835,65 +6198,83 @@ class AvalonGameManager:
                     try:
                         _, _, _, content_height = map(float, scrollregion.split())
                         canvas_height = canvas.winfo_height()
-                        
+
                         # Solo permitir scroll si el contenido es más alto que el canvas
                         if content_height > canvas_height:
                             canvas.yview_scroll(int(-1*(event.delta/120)), "units")
                     except (ValueError, AttributeError):
                         pass
                 return "break"
-        
+
         canvas.bind("<Enter>", on_canvas_enter)
         canvas.bind("<Leave>", on_canvas_leave)
         canvas.bind("<MouseWheel>", on_mousewheel)
-        
+
         game_vars = {}
-        
-        games_grid_frame = tk.Frame(scrollable_frame, bg=self.colors['bg_dark'])
+
+        games_grid_frame = tk.Frame(scrollable_frame, bg=palette['base'])
         games_grid_frame.pack(fill='x', padx=10, pady=10)
-        
+
         scrollable_frame.bind("<Enter>", on_canvas_enter)
         scrollable_frame.bind("<Leave>", on_canvas_leave)
         scrollable_frame.bind("<MouseWheel>", on_mousewheel)
         games_grid_frame.bind("<Enter>", on_canvas_enter)
         games_grid_frame.bind("<Leave>", on_canvas_leave)
         games_grid_frame.bind("<MouseWheel>", on_mousewheel)
-        
+
         cols = 8
         for col in range(cols):
-            games_grid_frame.grid_columnconfigure(col, weight=1)
-        
+            # Columnas del mismo ancho aunque las portadas tengan tamaños distintos
+            games_grid_frame.grid_columnconfigure(col, weight=1, uniform='export_cards')
+
         for idx, game in enumerate(self.games):
             game_vars[game['name']] = tk.BooleanVar(value=False)
             row = idx // cols
             col = idx % cols
             self.create_export_game_card(games_grid_frame, game, game_vars[game['name']], row, col, scroll_active, canvas, on_mousewheel, on_canvas_enter, on_canvas_leave)
-        
+
         # Configurar las filas del grid
         num_rows = (len(self.games) + cols - 1) // cols if self.games else 0
         for row in range(num_rows):
             games_grid_frame.grid_rowconfigure(row, weight=0)
-        
+
         canvas.pack(side='left', fill='both', expand=True)
-        
-        buttons_frame = tk.Frame(main_frame, bg=self.colors['bg_medium'])
-        buttons_frame.pack(fill='x', padx=0, pady=0, side='bottom')
-        
-        buttons_container = tk.Frame(buttons_frame, bg=self.colors['bg_medium'])
-        buttons_container.pack(fill='x', padx=20, pady=15)
-        
+
+        def refresh_counter(*args):
+            """Solo presentación: «seleccionados / total» en la cabecera."""
+            try:
+                if not counter_label.winfo_exists():
+                    return
+                selected = sum(1 for var in game_vars.values() if var.get())
+                text = f"✓  {selected} / {len(game_vars)}"
+                font = tkFont.Font(root=self.root, font=(self.ui_font_family, 10, 'bold'))
+                width = font.measure(text) + 30
+                if selected:
+                    fill, outline, foreground = palette['badge'], palette['accent'], palette['text']
+                else:
+                    fill, outline, foreground = palette['surface'], palette['border'], palette['muted']
+                badge = self._export_rounded_photo(width, 30, 15, fill, outline, 1)
+                counter_label.configure(text=text, image=badge, fg=foreground)
+                counter_label.image = badge
+            except tk.TclError:
+                pass
+
+        for var in game_vars.values():
+            var.trace_add('write', refresh_counter)
+        refresh_counter()
+
         def export_selected():
             selected_games = [g for g in self.games if game_vars[g['name']].get()]
             if not selected_games:
                 messagebox.showwarning(self.get_text('warning'), self.get_text('no_games'))
                 return
-            
+
             file_path = filedialog.asksaveasfilename(
                 defaultextension=".zip",
                 filetypes=[("ZIP files", "*.zip"), ("All files", "*.*")],
                 initialfile="exported_games.zip"
             )
-            
+
             if file_path:
                 try:
                     self.export_games_to_file(selected_games, file_path)
@@ -5901,157 +6282,206 @@ class AvalonGameManager:
                     export_window.destroy()
                 except Exception as e:
                     messagebox.showerror(self.get_text('error'), f"{self.get_text('export_failed')}: {str(e)}")
-        
-        cancel_btn = tk.Button(buttons_container,
-                              text=self.get_text('cancel'),
-                              bg=self.colors['bg_medium'],
-                              fg=self.colors['text'],
-                              font=('Segoe UI', 10, 'bold'),
-                              relief='flat',
-                              cursor='hand2',
-                              padx=35,
-                              pady=8,
-                              command=export_window.destroy)
+
+        cancel_btn = self._export_button(buttons_container, self.get_text('cancel'),
+                                         export_window.destroy, 'secondary', palette)
         cancel_btn.pack(side='right', padx=(10, 0))
-        
-        self._add_hover_effect(cancel_btn, self.colors['bg_light'], '#505060')
-        
-        export_btn = tk.Button(buttons_container,
-                              text=self.get_text('export_button'),
-                              bg=self.colors['accent'],
-                              fg='white',
-                              font=('Segoe UI', 10, 'bold'),
-                              relief='flat',
-                              cursor='hand2',
-                              padx=35,
-                              pady=10,
-                              command=export_selected)
+
+        export_btn = self._export_button(buttons_container, self.get_text('export_button'),
+                                         export_selected, 'primary', palette)
         export_btn.pack(side='right', padx=5)
-        
-        self._add_hover_effect(export_btn, self.colors['accent'], self.colors.get('accent_hover', '#5b7fde'))
-        
+
         export_window.update_idletasks()
         x = (export_window.winfo_screenwidth() - 1500) // 2
         y = (export_window.winfo_screenheight() - 850) // 2
         export_window.geometry(f"1500x850+{x}+{y}")
         export_window.deiconify()
-    
+
     def create_export_game_card(self, parent, game, game_var, row, col, scroll_active=None, canvas=None, on_mousewheel=None, on_canvas_enter=None, on_canvas_leave=None):
         """Crear tarjeta de juego para diálogo de exportación con layout grid"""
-        card_container = tk.Frame(parent, bg=self.colors['bg_dark'])
-        card_container.grid(row=row, column=col, padx=10, pady=10, sticky='nsew')
-        
+        palette = self._export_palette()
+        card_container = tk.Frame(parent, bg=palette['base'])
+        card_container.grid(row=row, column=col, padx=8, pady=8, sticky='nsew')
+
         if on_canvas_enter and on_canvas_leave:
             card_container.bind("<Enter>", on_canvas_enter)
             card_container.bind("<Leave>", on_canvas_leave)
-        
+
         if on_mousewheel:
             card_container.bind("<MouseWheel>", on_mousewheel)
-        
-        card_frame = tk.Frame(card_container, bg=self.colors['bg_light'], highlightthickness=2, relief='flat', bd=0, highlightbackground='#404050')
+
+        card_frame = tk.Frame(card_container, bg=palette['surface'], highlightthickness=1, relief='flat', bd=0,
+                              highlightbackground=palette['border'], highlightcolor=palette['border'])
         card_frame.pack(fill='both', expand=True)
-        
-        top_frame = tk.Frame(card_frame, bg=self.colors['bg_light'], height=180)
+
+        # Franja de acento visible cuando el juego está seleccionado (como en la biblioteca)
+        accent_strip = tk.Frame(card_frame, bg=palette['surface'], height=3)
+        accent_strip.pack(fill='x')
+
+        top_frame = tk.Frame(card_frame, bg=palette['surface'], height=self.EXPORT_COVER_SIZE[1] + 16)
         top_frame.pack(fill='x', padx=0, pady=0)
         top_frame.pack_propagate(False)
-        
+
         try:
-            image = Image.open(game['image_path'])
-            thumbnail = image.copy()
-            thumbnail.thumbnail((170, 170), Image.Resampling.LANCZOS)
-            photo = ImageTk.PhotoImage(thumbnail)
-            
-            image_label = tk.Label(top_frame, 
+            cover_source = Image.open(game['image_path']).convert('RGBA')
+            photo = self._export_cover_photo(cover_source)
+
+            image_label = tk.Label(top_frame,
                                   image=photo,
-                                  bg=self.colors['bg_dark'],
+                                  bg=palette['surface'],
                                   bd=0,
                                   highlightthickness=0,
                                   cursor='hand2')
             image_label.image = photo
-            image_label.pack(fill='both', expand=True, padx=8, pady=8)
+            image_label.pack(fill='both', expand=True, padx=10, pady=(8, 8))
         except Exception as e:
+            cover_source = None
+            tile = self._export_rounded_photo(self.EXPORT_COVER_SIZE[0], self.EXPORT_COVER_SIZE[1], 8, palette['tile'])
             placeholder = tk.Label(top_frame,
                                   text="🎮",
-                                  bg=self.colors['bg_light'],
-                                  fg=self.colors['text_muted'],
-                                  font=('Segoe UI', 60),
+                                  image=tile,
+                                  compound='center',
+                                  bg=palette['surface'],
+                                  fg=palette['muted'],
+                                  font=(self.ui_font_family, 30),
+                                  bd=0,
+                                  highlightthickness=0,
                                   cursor='hand2')
-            placeholder.pack(fill='both', expand=True, padx=8, pady=8)
+            placeholder.image = tile
+            placeholder.pack(fill='both', expand=True, padx=10, pady=(8, 8))
             image_label = placeholder
-        
-        content_frame = tk.Frame(card_frame, bg=self.colors['bg_light'])
-        content_frame.pack(fill='both', expand=True, padx=12, pady=10)
-        
+
+        cover_width = [self.EXPORT_COVER_SIZE[0]]
+
+        def fit_cover(event):
+            # Solo presentación: la portada se ajusta al ancho real de la tarjeta
+            width = max(48, min(self.EXPORT_COVER_SIZE[0], event.width - 20))
+            if width == cover_width[0]:
+                return
+            cover_width[0] = width
+            try:
+                if cover_source is not None:
+                    photo = self._export_cover_photo(cover_source, width)
+                else:
+                    photo = self._export_rounded_photo(width, self.EXPORT_COVER_SIZE[1], 8, palette['tile'])
+                image_label.config(image=photo)
+                image_label.image = photo
+            except Exception:
+                pass
+
+        top_frame.bind('<Configure>', fit_cover, add='+')
+
+        content_frame = tk.Frame(card_frame, bg=palette['surface'])
+        content_frame.pack(fill='both', expand=True, padx=12, pady=(2, 12))
+
+        unchecked_photo, checked_photo = self._export_checkbox_photos(palette)
         checkbox = tk.Checkbutton(content_frame,
                                  variable=game_var,
-                                 bg=self.colors['bg_light'],
-                                 fg=self.colors['text'],
-                                 activebackground=self.colors['bg_light'],
-                                 activeforeground=self.colors['text'],
-                                 cursor='hand2',
-                                 selectcolor=self.colors['accent'])
-        checkbox.pack(side='left', padx=(0, 8), pady=0)
-        
-        text_frame = tk.Frame(content_frame, bg=self.colors['bg_light'], cursor='hand2')
+                                 image=unchecked_photo,
+                                 selectimage=checked_photo,
+                                 indicatoron=False,
+                                 bg=palette['surface'],
+                                 fg=palette['text'],
+                                 activebackground=palette['surface'],
+                                 activeforeground=palette['text'],
+                                 selectcolor=palette['surface'],
+                                 relief='flat',
+                                 offrelief='flat',
+                                 overrelief='flat',
+                                 bd=0,
+                                 highlightthickness=0,
+                                 padx=0,
+                                 pady=0,
+                                 cursor='hand2')
+        checkbox.image = (unchecked_photo, checked_photo)
+        checkbox.pack(side='left', anchor='n', padx=(0, 10), pady=(1, 0))
+
+        text_frame = tk.Frame(content_frame, bg=palette['surface'], cursor='hand2')
         text_frame.pack(side='left', fill='both', expand=True)
-        
+
         name_label = tk.Label(text_frame,
                              text=game['name'][:22] + "..." if len(game['name']) > 22 else game['name'],
-                             bg=self.colors['bg_light'],
-                             fg=self.colors['text_primary'],
-                             font=('Segoe UI', 10, 'bold'),
+                             bg=palette['surface'],
+                             fg=palette['text'],
+                             font=(self.ui_font_family, 10, 'bold'),
                              anchor='w',
                              justify='left',
                              cursor='hand2',
                              wraplength=150)
         name_label.pack(fill='x', anchor='w', pady=(0, 3))
-        
+
         description = game.get('description', '')
         desc_preview = description[:45] + "..." if len(description) > 45 else description
         desc_label = tk.Label(text_frame,
                              text=desc_preview if desc_preview else "—",
-                             bg=self.colors['bg_light'],
-                             fg=self.colors['text_secondary'],
-                             font=('Segoe UI', 8),
+                             bg=palette['surface'],
+                             fg=palette['muted'],
+                             font=(self.ui_font_family, 8),
                              anchor='w',
                              justify='left',
                              cursor='hand2',
                              wraplength=150)
         desc_label.pack(fill='x', anchor='w', pady=(0, 0))
-        
+
+        def fit_text(event):
+            # Solo presentación: ajustar las líneas al ancho real de la tarjeta
+            wrap = max(60, event.width - 2)
+            if int(name_label.cget('wraplength')) != wrap:
+                name_label.config(wraplength=wrap)
+                desc_label.config(wraplength=wrap)
+
+        text_frame.bind('<Configure>', fit_text, add='+')
+
         def toggle_checkbox(event=None):
             game_var.set(not game_var.get())
-        
+
+        hovered = [False]
+
+        def paint_card():
+            """Solo presentación: colores según hover y selección."""
+            try:
+                if not card_frame.winfo_exists():
+                    return
+                selected = bool(game_var.get())
+            except tk.TclError:
+                return
+            if selected:
+                background = palette['surface_selected']
+                border = palette['accent']
+            elif hovered[0]:
+                background = palette['surface_hover']
+                border = palette['border_hover']
+            else:
+                background = palette['surface']
+                border = palette['border']
+            card_frame.config(bg=background, highlightbackground=border, highlightcolor=border)
+            accent_strip.config(bg=palette['accent'] if selected else background)
+            for widget in (top_frame, content_frame, text_frame, image_label):
+                widget.config(bg=background)
+            name_label.config(bg=background)
+            desc_label.config(bg=background)
+            checkbox.config(bg=background, activebackground=background, selectcolor=background)
+
         def on_card_enter(event):
-            card_frame.config(bg='#2a2f38', highlightbackground=self.colors['accent'])
-            top_frame.config(bg='#2a2f38')
-            content_frame.config(bg='#2a2f38')
-            name_label.config(bg='#2a2f38', fg='#ffffff')
-            desc_label.config(bg='#2a2f38', fg='#c0c0c8')
-            text_frame.config(bg='#2a2f38')
-            if image_label:
-                image_label.config(bg='#2a2f38')
-            checkbox.config(bg='#2a2f38', activebackground='#2a2f38')
-        
+            hovered[0] = True
+            paint_card()
+
         def on_card_leave(event):
-            card_frame.config(bg=self.colors['bg_light'], highlightbackground='#404050')
-            top_frame.config(bg=self.colors['bg_light'])
-            content_frame.config(bg=self.colors['bg_light'])
-            name_label.config(bg=self.colors['bg_light'], fg=self.colors['text_primary'])
-            desc_label.config(bg=self.colors['bg_light'], fg=self.colors['text_secondary'])
-            text_frame.config(bg=self.colors['bg_light'])
-            if image_label:
-                image_label.config(bg=self.colors['bg_light'])
-            checkbox.config(bg=self.colors['bg_light'], activebackground=self.colors['bg_light'])
-        
+            hovered[0] = False
+            paint_card()
+
         def on_card_hover_enter(event):
             on_card_enter(event)
-        
+
         def on_card_hover_leave(event):
             on_card_leave(event)
-        
+
+        game_var.trace_add('write', lambda *args: paint_card())
+
         card_frame.bind("<Enter>", on_card_hover_enter)
         card_frame.bind("<Leave>", on_card_hover_leave)
+        accent_strip.bind("<Enter>", on_card_hover_enter)
+        accent_strip.bind("<Leave>", on_card_hover_leave)
         top_frame.bind("<Enter>", on_card_hover_enter)
         top_frame.bind("<Leave>", on_card_hover_leave)
         image_label.bind("<Enter>", on_card_hover_enter)
@@ -6066,9 +6496,10 @@ class AvalonGameManager:
         checkbox.bind("<Leave>", on_card_hover_leave)
         desc_label.bind("<Enter>", on_card_hover_enter)
         desc_label.bind("<Leave>", on_card_hover_leave)
-        
+
         if on_mousewheel:
             card_frame.bind("<MouseWheel>", on_mousewheel)
+            accent_strip.bind("<MouseWheel>", on_mousewheel)
             top_frame.bind("<MouseWheel>", on_mousewheel)
             image_label.bind("<MouseWheel>", on_mousewheel)
             name_label.bind("<MouseWheel>", on_mousewheel)
@@ -6076,10 +6507,10 @@ class AvalonGameManager:
             text_frame.bind("<MouseWheel>", on_mousewheel)
             checkbox.bind("<MouseWheel>", on_mousewheel)
             desc_label.bind("<MouseWheel>", on_mousewheel)
-        
+
         def on_text_click(event):
             toggle_checkbox()
-        
+
         image_label.bind("<Button-1>", on_text_click)
         name_label.bind("<Button-1>", on_text_click)
         desc_label.bind("<Button-1>", on_text_click)
@@ -6192,118 +6623,239 @@ class AvalonGameManager:
             return False
         return True
     
+    # --- Presentación de la guía de usuario (solo aspecto visual) --------------
+    GUIDE_SIDEBAR_WIDTH = 240
+
+    def _guide_palette(self):
+        """Colores de la guía derivados del tema activo (sobre la paleta de exportación)."""
+        palette = dict(self._export_palette())
+        base, surface, text, accent = palette['base'], palette['surface'], palette['text'], palette['accent']
+        body = self.blend_colors(text, surface, 0.86)
+        if self._export_contrast(body, surface) < 7:
+            body = text
+        tip_fill = self.blend_colors(accent, surface, 0.07)
+        palette.update({
+            'body': body,
+            'tip_fill': tip_fill,
+            'tip_border': self.blend_colors(accent, surface, 0.45),
+            'icon_tile': self.blend_colors(accent, surface, 0.16),
+            'key_bg': self.blend_colors(text, surface, 0.10),
+            'sidebar': self.blend_colors(text, base, 0.03) if not self._search_is_light(base) else palette['surface'],
+            'nav_hover': self.blend_colors(text, base, 0.07),
+            'nav_selected': self.blend_colors(accent, base, 0.16),
+            'scroll_thumb': self.blend_colors(text, base, 0.28),
+            'scroll_thumb_hover': self.blend_colors(text, base, 0.40),
+        })
+        if self._export_contrast(palette['muted'], palette['nav_selected']) < 4.5:
+            palette['muted'] = self.blend_colors(text, palette['muted'], 0.5)
+        if self._export_contrast(body, tip_fill) < 7:
+            palette['body'] = text
+        return palette
+
+    def _guide_emoji_font(self, size):
+        return ('Segoe UI Emoji', size) if sys.platform == 'win32' else (self.ui_font_family, size)
+
+    @staticmethod
+    def _guide_split_title(title):
+        """Separar el emoji inicial (si lo hay) del texto de un título."""
+        words = title.split(maxsplit=1)
+        if len(words) == 2 and not any(char.isalnum() for char in words[0]):
+            return words[0], words[1]
+        return None, title
+
+    def _guide_panel(self, parent, fill, border, background, radius=12):
+        """Panel con esquinas redondeadas suavizadas y borde fino (nueve piezas).
+
+        Devuelve (exterior, interior, repintar(fill, border)).
+        """
+        outer = tk.Frame(parent, bg=background, bd=0, highlightthickness=0)
+        outer.grid_columnconfigure(1, weight=1)
+        outer.grid_rowconfigure(1, weight=1)
+        corners = {key: tk.Label(outer, bd=0, highlightthickness=0, bg=background)
+                   for key in ('nw', 'ne', 'sw', 'se')}
+        edges = {
+            'n': tk.Frame(outer, height=radius, bd=0, highlightthickness=0),
+            's': tk.Frame(outer, height=radius, bd=0, highlightthickness=0),
+            'w': tk.Frame(outer, width=radius, bd=0, highlightthickness=0),
+            'e': tk.Frame(outer, width=radius, bd=0, highlightthickness=0),
+        }
+        lines = {
+            'n': tk.Frame(edges['n'], height=1, bd=0), 's': tk.Frame(edges['s'], height=1, bd=0),
+            'w': tk.Frame(edges['w'], width=1, bd=0), 'e': tk.Frame(edges['e'], width=1, bd=0),
+        }
+        lines['n'].pack(side=tk.TOP, fill=tk.X)
+        lines['s'].pack(side=tk.BOTTOM, fill=tk.X)
+        lines['w'].pack(side=tk.LEFT, fill=tk.Y)
+        lines['e'].pack(side=tk.RIGHT, fill=tk.Y)
+        for frame in edges.values():
+            frame.pack_propagate(False)
+        inner = tk.Frame(outer, bd=0, highlightthickness=0)
+        corners['nw'].grid(row=0, column=0)
+        edges['n'].grid(row=0, column=1, sticky='ew')
+        corners['ne'].grid(row=0, column=2)
+        edges['w'].grid(row=1, column=0, sticky='ns')
+        inner.grid(row=1, column=1, sticky='nsew')
+        edges['e'].grid(row=1, column=2, sticky='ns')
+        corners['sw'].grid(row=2, column=0)
+        edges['s'].grid(row=2, column=1, sticky='ew')
+        corners['se'].grid(row=2, column=2)
+
+        def paint(new_fill, new_border):
+            full = self._export_rounded_photo(radius * 2, radius * 2, radius, new_fill, new_border, 1)
+            photos = self.__dict__.setdefault('_guide_corner_cache', {})
+            for key, box in (('nw', (0, 0)), ('ne', (radius, 0)), ('sw', (0, radius)), ('se', (radius, radius))):
+                cache_key = (radius, new_fill, new_border, key)
+                photo = photos.get(cache_key)
+                if photo is None:
+                    if len(photos) > 160:
+                        photos.clear()
+                    image = ImageTk.getimage(full).crop((box[0], box[1], box[0] + radius, box[1] + radius))
+                    photo = ImageTk.PhotoImage(image, master=self.root)
+                    photos[cache_key] = photo
+                corners[key].configure(image=photo)
+                corners[key].image = photo
+            for frame in edges.values():
+                frame.configure(bg=new_fill)
+            for line in lines.values():
+                line.configure(bg=new_border)
+            inner.configure(bg=new_fill)
+
+        paint(fill, border)
+        return outer, inner, paint
+
+    def _guide_icon_tile(self, parent, icon, palette, background, size=40, font_size=17):
+        """Icono (emoji) sobre una baldosa redondeada teñida con el acento."""
+        tile = self._export_rounded_photo(size, size, size // 4, palette['icon_tile'])
+        label = tk.Label(parent, text=icon, image=tile, compound='center', bg=background,
+                         fg=palette['accent'], font=self._guide_emoji_font(font_size),
+                         bd=0, highlightthickness=0)
+        label.image = tile
+        return label
+
+    def _guide_scrollbar(self, parent, command):
+        palette = self._guide_palette()
+        return GuideScrollbar(parent, command, palette['base'], palette['scroll_thumb'],
+                              palette['scroll_thumb_hover'])
+
+    def _guide_page(self, parent, title, subtitle):
+        """Página desplazable de un apartado con su encabezado; devuelve (canvas, barra, contenido)."""
+        palette = self._guide_palette()
+        parent.configure(bg=palette['base'])
+        canvas = tk.Canvas(parent, bg=palette['base'], highlightthickness=0, bd=0)
+        scrollbar = self._guide_scrollbar(parent, canvas.yview)
+        scrollable_frame = tk.Frame(canvas, bg=palette['base'])
+        scrollable_frame.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollable_frame._guide_cards = []
+        parent._guide_canvas = canvas
+        parent._guide_content = scrollable_frame
+
+        intro_frame = tk.Frame(scrollable_frame, bg=palette['base'])
+        intro_frame.pack(fill=tk.X, pady=(28, 18), padx=32)
+        icon, text = self._guide_split_title(title)
+        if icon:
+            self._guide_icon_tile(intro_frame, icon, palette, palette['base'], size=46, font_size=20).pack(
+                side=tk.LEFT, anchor='n', padx=(0, 16))
+        text_frame = tk.Frame(intro_frame, bg=palette['base'])
+        text_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        intro_title = tk.Label(text_frame, text=text, bg=palette['base'], fg=palette['text'],
+                               font=(self.ui_font_family, 19, 'bold'), anchor='w', justify='left')
+        intro_title.pack(fill=tk.X, anchor='w')
+        intro_subtitle = tk.Label(text_frame, text=subtitle, bg=palette['base'], fg=palette['muted'],
+                                  font=(self.ui_font_family, 11), anchor='w', justify='left')
+        intro_subtitle.pack(fill=tk.X, anchor='w', pady=(3, 0))
+
+        def fit(event):
+            for label in (intro_title, intro_subtitle):
+                if int(label.cget('wraplength')) != max(200, event.width):
+                    label.configure(wraplength=max(200, event.width))
+        text_frame.bind('<Configure>', fit, add='+')
+        tk.Frame(scrollable_frame, bg=palette['separator'], height=1).pack(fill=tk.X, padx=32, pady=(0, 10))
+        return canvas, scrollbar, scrollable_frame
+
     def show_user_guide_dialog(self):
         """Mostrar ventana de Guía de Usuario con diseño ultra moderno"""
+        palette = self._guide_palette()
         guide_window = tk.Toplevel(self.root)
         guide_window.withdraw()  # Ocultar la ventana inicialmente
         guide_window.title(self.get_text('user_guide_title'))
         guide_width = max(640, min(1100, guide_window.winfo_screenwidth() - 80))
         guide_height = max(520, min(800, guide_window.winfo_screenheight() - 100))
         guide_window.geometry(f"{guide_width}x{guide_height}")
-        guide_window.configure(bg=self.colors['bg_dark'])
+        guide_window.configure(bg=palette['base'])
         guide_window.resizable(True, True)
         self.apply_window_icon(guide_window)
         guide_window.minsize(min(800, guide_width), min(600, guide_height))
-        
+
         # Centrar la ventana
         guide_window.transient(self.root)
-        
+
         # Importar el módulo ttk para las pestañas
         from tkinter import ttk
-        
-        # Header moderno con gradiente mejorado
-        header_frame = tk.Frame(guide_window, bg=self.colors['bg_dark'], height=120)
-        header_frame.pack(fill=tk.X, padx=0, pady=0)
-        header_frame.pack_propagate(False)
-        
-        # Canvas principal del header
-        header_canvas = tk.Canvas(header_frame, bg=self.colors['accent'], highlightthickness=0, height=120)
-        header_canvas.pack(fill=tk.BOTH, expand=True)
-        
-        # Gradiente diagonal mejorado
-        for i in range(120):
-            # Crear un gradiente más sofisticado
-            progress = i / 120.0
-            alpha1 = 1.0 - progress * 0.4
-            alpha2 = 0.8 - progress * 0.6
-            
-            # Color principal
-            color1 = self.blend_colors(self.colors['accent'], self.colors['bg_dark'], alpha1)
-            # Color secundario para profundidad
-            if i < 60:
-                color2 = self.blend_colors('#6366f1', color1, 0.3)
-            else:
-                color2 = color1
-            
-            header_canvas.create_line(0, i, 1000, i, fill=color2, width=1)
-        
-        # Elementos decorativos en el header
-        # Círculos decorativos con transparencia
-        for x, y, size, alpha in [(150, 30, 40, 0.1), (850, 40, 60, 0.08), (750, 80, 30, 0.12)]:
-            color = self.blend_colors('#ffffff', self.colors['accent'], alpha)
-            header_canvas.create_oval(x, y, x+size, y+size, fill=color, outline='')
-        
-        # Icono principal del header
-        header_canvas.create_text(80, 60, text="📚", font=('Segoe UI Emoji', 32), fill='white')
-        
-        # Título principal del header con sombra
-        # Sombra del texto
-        header_canvas.create_text(502, 47, text=self.get_text('user_guide_title'),
-                                 fill='#000000', font=('Segoe UI', 24, 'bold'), anchor='center')
-        # Texto principal
-        header_canvas.create_text(500, 45, text=self.get_text('user_guide_title'),
-                                 fill='white', font=('Segoe UI', 24, 'bold'), anchor='center')
-        
-        # Subtítulo estilizado
-        header_canvas.create_text(500, 75, text=self.get_text('guide_subtitle'),
-                                 fill='#e5e7eb', font=('Segoe UI', 12), anchor='center')
-        
-        # Línea decorativa
-        header_canvas.create_line(350, 95, 650, 95, fill='#ffffff', width=2)
-        
-        # Frame contenedor principal con padding mejorado
-        main_container = tk.Frame(guide_window, bg=self.colors['bg_dark'])
-        main_container.pack(fill=tk.BOTH, expand=True, padx=20, pady=(15, 20))
-        
+
+        # Cabecera: icono, título y descripción breve
+        header_frame = tk.Frame(guide_window, bg=palette['base'])
+        header_frame.pack(fill=tk.X, padx=28, pady=(22, 18))
+        self._guide_icon_tile(header_frame, "📚", palette, palette['base'], size=52, font_size=22).pack(
+            side=tk.LEFT, padx=(0, 16))
+        header_text = tk.Frame(header_frame, bg=palette['base'])
+        header_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        header_title = tk.Label(header_text, text=self.get_text('user_guide_title'),
+                                bg=palette['base'], fg=palette['text'],
+                                font=(self.ui_font_family, 20, 'bold'), anchor='w', justify='left')
+        header_title.pack(fill=tk.X, anchor='w')
+        header_subtitle = tk.Label(header_text, text=self.get_text('guide_subtitle'),
+                                   bg=palette['base'], fg=palette['muted'],
+                                   font=(self.ui_font_family, 11), anchor='w', justify='left')
+        header_subtitle.pack(fill=tk.X, anchor='w', pady=(2, 0))
+
+        def fit_header(event):
+            for label in (header_title, header_subtitle):
+                if int(label.cget('wraplength')) != max(200, event.width):
+                    label.configure(wraplength=max(200, event.width))
+        header_text.bind('<Configure>', fit_header, add='+')
+        tk.Frame(guide_window, bg=palette['separator'], height=1).pack(fill=tk.X)
+
+        # Cuerpo: índice lateral y contenido
+        main_container = tk.Frame(guide_window, bg=palette['base'])
+        main_container.pack(fill=tk.BOTH, expand=True)
+
+        sidebar = tk.Frame(main_container, bg=palette['sidebar'], width=self.GUIDE_SIDEBAR_WIDTH)
+        sidebar.pack(side=tk.LEFT, fill=tk.Y)
+        sidebar.pack_propagate(False)
+        tk.Frame(main_container, bg=palette['separator'], width=1).pack(side=tk.LEFT, fill=tk.Y)
+
         # Crear el Notebook con estilo personalizado sin afectar el tema global
         notebook = ttk.Notebook(main_container)
         notebook.pack(fill=tk.BOTH, expand=True)
-        
+
         # Guardar el tema actual para restaurarlo después
         style = ttk.Style()
         original_theme = style.theme_use()
-        
+
         # Configurar estilos únicos solo para esta ventana
         try:
-            # Crear estilos únicos que no interfieran con los existentes
-            style.configure('GuideWindow.TNotebook', 
-                           background=self.colors['bg_dark'], 
+            # Las pestañas se sustituyen por el índice lateral: el cuaderno solo
+            # muestra la página seleccionada, sin bordes.
+            style.configure('GuideWindow.TNotebook',
+                           background=palette['base'],
+                           bordercolor=palette['base'],
+                           lightcolor=palette['base'],
+                           darkcolor=palette['base'],
                            borderwidth=0,
                            tabmargins=[0, 0, 0, 0])
-            
-            # Estilo único para las pestañas de la guía
-            style.configure('GuideWindow.TNotebook.Tab',
-                           padding=[30, 15],
-                           font=('Segoe UI', 11, 'bold'),
-                           focuscolor='none',
-                           background=self.colors['bg_medium'],
-                           foreground=self.colors['text_secondary'],
-                           borderwidth=0,
-                           relief='flat')
-            
-            # Mapeo de estados para pestañas de la guía
-            style.map('GuideWindow.TNotebook.Tab',
-                     background=[('selected', self.colors['accent']),
-                               ('active', self.colors['bg_light'])],
-                     foreground=[('selected', 'white'),
-                               ('active', self.colors['text'])])
-            
+            style.layout('GuideWindow.TNotebook', [('Notebook.client', {'sticky': 'nswe'})])
+            style.layout('GuideWindow.TNotebook.Tab', [])
+
             notebook.configure(style='GuideWindow.TNotebook')
-            
+
         except Exception as e:
             # Si hay error con los estilos, usar el notebook básico
             print(f"Warning: Could not apply custom styles: {e}")
-        
+
         # Función para restaurar tema cuando se cierre la ventana
         def on_guide_window_close():
             try:
@@ -6312,49 +6864,141 @@ class AvalonGameManager:
             except:
                 pass
             guide_window.destroy()
-        
+
         guide_window.protocol("WM_DELETE_WINDOW", on_guide_window_close)
-        
+
         # Crear las pestañas con iconos mejorados
-        games_frame = tk.Frame(notebook, bg=self.colors['bg_dark'])
+        games_frame = tk.Frame(notebook, bg=palette['base'])
         notebook.add(games_frame, text="🎮  " + self.get_text('guide_tab_games').upper())
-        
-        maps_frame = tk.Frame(notebook, bg=self.colors['bg_dark'])
+
+        maps_frame = tk.Frame(notebook, bg=palette['base'])
         notebook.add(maps_frame, text="🗺️  " + self.get_text('guide_tab_maps').upper())
-        
-        features_frame = tk.Frame(notebook, bg=self.colors['bg_dark'])
+
+        features_frame = tk.Frame(notebook, bg=palette['base'])
         notebook.add(features_frame, text="✨  " + self.get_text('guide_tab_features').upper())
-        
-        tips_frame = tk.Frame(notebook, bg=self.colors['bg_dark'])
+
+        tips_frame = tk.Frame(notebook, bg=palette['base'])
         notebook.add(tips_frame, text="💡  " + self.get_text('guide_tab_tips').upper())
-        
+
         # Nueva pestaña de atajos de teclado
-        shortcuts_frame = tk.Frame(notebook, bg=self.colors['bg_dark'])
+        shortcuts_frame = tk.Frame(notebook, bg=palette['base'])
         notebook.add(shortcuts_frame, text="⌨️  " + self.get_text('guide_tab_shortcuts').upper())
-        
+
         # Crear contenido moderno para cada pestaña
         self.create_modern_guide_games_tab(games_frame)
         self.create_modern_guide_maps_tab(maps_frame)
         self.create_modern_guide_features_tab(features_frame)
         self.create_modern_guide_tips_tab(tips_frame)
         self.create_modern_guide_shortcuts_tab(shortcuts_frame)
-        
+
+        # Índice lateral: un apartado por pestaña y, bajo el activo, sus secciones
+        sections = [
+            (games_frame, "🎮", self.get_text('guide_tab_games')),
+            (maps_frame, "🗺️", self.get_text('guide_tab_maps')),
+            (features_frame, "✨", self.get_text('guide_tab_features')),
+            (tips_frame, "💡", self.get_text('guide_tab_tips')),
+            (shortcuts_frame, "⌨️", self.get_text('guide_tab_shortcuts')),
+        ]
+        self._build_guide_sidebar(sidebar, notebook, sections, palette)
+
         # Agregar animación de entrada
         self.animate_guide_window_entrance(guide_window)
-        
-        # Centrar la ventana en la pantalla
+
+        # Centrar la ventana en la pantalla (con el tamaño calculado arriba:
+        # la ventana aún está oculta y su tamaño real todavía no se conoce)
         guide_window.update_idletasks()
         center_window_on_primary_monitor(
-            guide_window, guide_window.winfo_width(), guide_window.winfo_height()
+            guide_window, guide_width, guide_height
         )
-        
+
         # Mostrar la ventana con efecto fade-in
         guide_window.deiconify()
         guide_window.wait_visibility()
         guide_window.grab_set()
         guide_window.attributes('-alpha', 0.0)
         self.fade_in_window(guide_window)
-    
+
+    def _build_guide_sidebar(self, sidebar, notebook, sections, palette):
+        """Índice lateral de la guía: selecciona la página del cuaderno y lleva a cada sección."""
+        font = (self.ui_font_family, 11)
+        font_selected = (self.ui_font_family, 11, 'bold')
+        sub_font = (self.ui_font_family, 10)
+        tk.Frame(sidebar, bg=palette['sidebar'], height=14).pack(fill=tk.X)
+        items = []
+
+        def scroll_to(page, card):
+            canvas = getattr(page, '_guide_canvas', None)
+            content = getattr(page, '_guide_content', None)
+            if canvas is None or content is None:
+                return
+            try:
+                total = max(1, content.winfo_height())
+                canvas.yview_moveto(max(0.0, (card.winfo_y() - 12) / total))
+            except tk.TclError:
+                pass
+
+        def open_section(page, card=None):
+            notebook.select(page)
+            if card is not None:
+                sidebar.after_idle(lambda: scroll_to(page, card))
+
+        def paint():
+            try:
+                current = notebook.select()
+            except tk.TclError:
+                return
+            for item in items:
+                selected = str(item['page']) == current
+                background = palette['nav_selected'] if selected else (
+                    palette['nav_hover'] if item['hover'] else palette['sidebar'])
+                item['row'].configure(bg=background)
+                item['bar'].configure(bg=palette['accent'] if selected else background)
+                item['icon'].configure(bg=background)
+                item['text'].configure(bg=background, fg=palette['text'] if selected else palette['muted'],
+                                       font=font_selected if selected else font)
+                if selected:
+                    item['subs'].pack(fill=tk.X, after=item['row'], pady=(2, 8))
+                else:
+                    item['subs'].pack_forget()
+
+        for page, icon, name in sections:
+            row = tk.Frame(sidebar, bg=palette['sidebar'], cursor='hand2')
+            row.pack(fill=tk.X, padx=10, pady=1)
+            bar = tk.Frame(row, bg=palette['sidebar'], width=3)
+            bar.pack(side=tk.LEFT, fill=tk.Y)
+            icon_label = tk.Label(row, text=icon, bg=palette['sidebar'], fg=palette['accent'],
+                                  font=self._guide_emoji_font(13), width=2, cursor='hand2')
+            icon_label.pack(side=tk.LEFT, padx=(10, 6), pady=8)
+            text_label = tk.Label(row, text=name, bg=palette['sidebar'], fg=palette['muted'], font=font,
+                                  anchor='w', justify='left', cursor='hand2',
+                                  wraplength=self.GUIDE_SIDEBAR_WIDTH - 90)
+            text_label.pack(side=tk.LEFT, fill=tk.X, expand=True, pady=8)
+            subs = tk.Frame(sidebar, bg=palette['sidebar'])
+            content = getattr(page, '_guide_content', None)
+            for card_title, card in getattr(content, '_guide_cards', []):
+                sub = tk.Label(subs, text=card_title, bg=palette['sidebar'], fg=palette['muted'], font=sub_font,
+                               anchor='w', justify='left', cursor='hand2',
+                               wraplength=self.GUIDE_SIDEBAR_WIDTH - 80)
+                sub.pack(fill=tk.X, padx=(56, 14), pady=3)
+                sub.bind('<Enter>', lambda event, w=sub: w.configure(fg=palette['accent']))
+                sub.bind('<Leave>', lambda event, w=sub: w.configure(fg=palette['muted']))
+                sub.bind('<Button-1>', lambda event, p=page, c=card: open_section(p, c))
+            item = {'page': page, 'row': row, 'bar': bar, 'icon': icon_label, 'text': text_label,
+                    'subs': subs, 'hover': False}
+            items.append(item)
+
+            def set_hover(value, item=item):
+                item['hover'] = value
+                paint()
+
+            for widget in (row, bar, icon_label, text_label):
+                widget.bind('<Enter>', lambda event, h=set_hover: h(True))
+                widget.bind('<Leave>', lambda event, h=set_hover: h(False))
+                widget.bind('<Button-1>', lambda event, p=page: open_section(p))
+
+        notebook.bind('<<NotebookTabChanged>>', lambda event: paint(), add='+')
+        paint()
+
     def animate_guide_window_entrance(self, window):
         """Animación de entrada suave para la ventana de guía"""
         def animate_scale(scale=0.95):
@@ -6424,154 +7068,159 @@ class AvalonGameManager:
         
         return rgb_to_hex(mixed_rgb)
     
-    def create_modern_card(self, parent, icon, title, content, icon_bg=None, action_button=None, icon_font_size=20):
+    def _guide_fill_text(self, text_widget, content, palette, variant):
+        """Insertar el contenido tal cual, con estilos para listas, pasos y atajos."""
+        body_font = (self.ui_font_family, 11)
+        text_widget.tag_configure('para', spacing1=2, spacing2=3, spacing3=6)
+        text_widget.tag_configure('item', lmargin1=0, lmargin2=20, spacing1=2, spacing2=3, spacing3=6)
+        text_widget.tag_configure('subitem', lmargin1=14, lmargin2=34, spacing1=0, spacing2=2, spacing3=4,
+                                  foreground=palette['muted'], font=(self.ui_font_family, 10))
+        text_widget.tag_configure('mark', foreground=palette['accent'], font=(self.ui_font_family, 11, 'bold'))
+        text_widget.tag_configure('key', background=palette['key_bg'], foreground=palette['text'],
+                                  font=(self.ui_font_family, 10, 'bold'))
+        lines = content.split('\n')
+        for index, line in enumerate(lines):
+            newline = '\n' if index < len(lines) - 1 else ''
+            numbered = re.match(r'^(\s*)(\d+\.)(\s)', line)
+            bulleted = re.match(r'^(\s*)(•)(\s)', line)
+            if numbered or bulleted:
+                match = numbered or bulleted
+                nested = bool(match.group(1))
+                block = 'subitem' if nested else 'item'
+                start = text_widget.index('end-1c')
+                text_widget.insert('end', line + newline, block)
+                mark_start = f"{start}+{len(match.group(1))}c"
+                text_widget.tag_add('mark', mark_start, f"{mark_start}+{len(match.group(2))}c")
+                if variant == 'shortcuts' and bulleted and not nested:
+                    key = re.match(r'^•\s(.+?)\s-\s', line)
+                    if key:
+                        key_start = f"{start}+2c"
+                        text_widget.tag_add('key', key_start, f"{key_start}+{len(key.group(1))}c")
+            else:
+                text_widget.insert('end', line + newline, 'para')
+        text_widget.configure(font=body_font)
+
+    def _guide_autosize_text(self, text_widget, holder):
+        """Ajustar la altura del contenedor al texto envuelto (sin cortes ni huecos)."""
+        def resize(event=None):
+            try:
+                result = text_widget.count('1.0', 'end', 'update', 'ypixels')
+            except tk.TclError:
+                return
+            if isinstance(result, tuple):
+                result = result[0] if result else 0
+            height = int(result or 0) + 2
+            if height > 2 and int(holder.cget('height')) != height:
+                holder.configure(height=height)
+        text_widget.bind('<Configure>', resize, add='+')
+        holder.after_idle(resize)
+
+    def create_modern_card(self, parent, icon, title, content, icon_bg=None, action_button=None, icon_font_size=20,
+                           variant=None):
         """Crear una tarjeta moderna e interactiva para la guía"""
-        if icon_bg is None:
-            icon_bg = self.colors['accent']
-        
+        palette = self._guide_palette()
+        tip = variant == 'tip'
+        fill = palette['tip_fill'] if tip else palette['surface']
+        border = palette['tip_border'] if tip else palette['border']
+        border_hover = palette['accent'] if tip else palette['border_hover']
+
         # Frame contenedor principal con margen
-        container_frame = tk.Frame(parent, bg=self.colors['bg_dark'])
-        container_frame.pack(fill=tk.X, padx=25, pady=15)
-        
-        # Frame principal de la tarjeta sin canvas - más simple y funcional
-        card_frame = tk.Frame(container_frame, bg=self.colors['bg_medium'], relief='solid', bd=1)
-        card_frame.pack(fill=tk.X, pady=5)
-        
-        # Configurar borde sutil
-        border_color = self.blend_colors(self.colors['accent'], self.colors['bg_medium'], 0.3)
-        card_frame.configure(highlightbackground=border_color, highlightthickness=1, bd=0)
-        
+        container_frame = tk.Frame(parent, bg=palette['base'])
+        container_frame.pack(fill=tk.X, padx=32, pady=8)
+
+        # Panel redondeado con borde fino
+        card_frame, panel_inner, paint_panel = self._guide_panel(container_frame, fill, border, palette['base'])
+        card_frame.pack(fill=tk.X)
+
+        if tip:
+            # Bloque destacado: franja de acento a la izquierda
+            tk.Frame(panel_inner, bg=palette['accent'], width=3).pack(side=tk.LEFT, fill=tk.Y, padx=(0, 4))
+
         # Padding interno
-        inner_frame = tk.Frame(card_frame, bg=self.colors['bg_medium'])
-        inner_frame.pack(fill=tk.BOTH, expand=True, padx=25, pady=20)
-        
+        inner_frame = tk.Frame(panel_inner, bg=fill)
+        inner_frame.pack(fill=tk.BOTH, expand=True, padx=(10, 12), pady=(6, 8))
+
         # Header con icono y título
-        header_frame = tk.Frame(inner_frame, bg=self.colors['bg_medium'])
-        header_frame.pack(fill=tk.X, pady=(0, 15))
-        
-        # Icono con efecto visual
-        icon_frame = tk.Frame(header_frame, bg=self.colors['bg_medium'])
-        icon_frame.pack(side=tk.LEFT, padx=(0, 20))
-        
-        # Canvas solo para el icono (más pequeño y controlado)
-        icon_canvas = tk.Canvas(icon_frame, width=60, height=60, bg=self.colors['bg_medium'], 
-                               highlightthickness=0, bd=0)
-        icon_canvas.pack()
-        
-        # Efecto glow para el icono
-        glow_color = self.blend_colors(icon_bg, self.colors['bg_medium'], 0.3)
-        icon_canvas.create_oval(5, 5, 55, 55, fill=glow_color, outline='', width=0)
-        icon_canvas.create_oval(8, 8, 52, 52, fill=icon_bg, outline='', width=0)
-        icon_canvas.create_text(30, 30, text=icon, fill='white', font=('Segoe UI Emoji', icon_font_size, 'bold'))
-        
-        # Área de texto
-        text_frame = tk.Frame(header_frame, bg=self.colors['bg_medium'])
-        text_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        
-        # Título principal
-        title_label = tk.Label(text_frame, text=title,
-                              bg=self.colors['bg_medium'],
-                              fg=self.colors['text'],
-                              font=('Segoe UI', 16, 'bold'),
+        header_frame = tk.Frame(inner_frame, bg=fill)
+        header_frame.pack(fill=tk.X, pady=(0, 10))
+
+        icon_label = self._guide_icon_tile(header_frame, icon, palette, fill,
+                                           size=40, font_size=max(13, icon_font_size - 4))
+        icon_label.pack(side=tk.LEFT, padx=(0, 14))
+
+        # Título principal (sin el emoji inicial: ya lo muestra el icono)
+        _, title_text = self._guide_split_title(title)
+        title_label = tk.Label(header_frame, text=title_text.rstrip(':').rstrip(),
+                              bg=fill,
+                              fg=palette['text'],
+                              font=(self.ui_font_family, 14, 'bold'),
                               anchor='w', justify='left')
-        title_words = title.split(maxsplit=1)
-        if len(title_words) == 2 and not any(char.isalnum() for char in title_words[0]):
-            title_label.configure(text=title_words[1])
-        title_label.pack(fill=tk.X, pady=(5, 0))
-        
-        # Contenido principal con texto ajustable
-        content_frame = tk.Frame(inner_frame, bg=self.colors['bg_medium'])
-        content_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 15))
-        
-        # Usar Text widget en lugar de Label para mejor control del contenido
-        content_lines = content.splitlines() or ['']
-        estimated_wrapped_lines = sum(
-            max(1, (len(line) + 59) // 60) for line in content_lines
-        )
+        title_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        def fit_title(event):
+            wrap = max(120, event.width - 70)
+            if int(title_label.cget('wraplength')) != wrap:
+                title_label.configure(wraplength=wrap)
+        header_frame.bind('<Configure>', fit_title, add='+')
+
+        # Contenido: el texto original, con listas y pasos bien sangrados
+        content_frame = tk.Frame(inner_frame, bg=fill, height=60)
+        content_frame.pack(fill=tk.X, padx=(54, 0))
+        content_frame.pack_propagate(False)
         content_text = tk.Text(content_frame,
                               wrap=tk.WORD,
-                              bg=self.colors['bg_light'],
-                              fg=self.colors['text_secondary'],
-                              font=('Segoe UI', 11),
+                              bg=fill,
+                              fg=palette['body'],
+                              font=(self.ui_font_family, 11),
                               relief='flat',
-                              padx=15,
-                              pady=12,
-                              height=max(4, estimated_wrapped_lines),
+                              bd=0,
+                              highlightthickness=0,
+                              padx=0,
+                              pady=0,
+                              height=1,
                               cursor='arrow',
-                              selectbackground=self.colors['accent'],
-                              selectforeground='white')
+                              selectbackground=palette['accent'],
+                              selectforeground=palette['on_accent'],
+                              inactiveselectbackground=palette['key_bg'])
         content_text.pack(fill=tk.BOTH, expand=True)
-        content_text.insert('1.0', content)
+        self._guide_fill_text(content_text, content, palette, variant)
         content_text.config(state='disabled')  # Solo lectura
-        
+        self._guide_autosize_text(content_text, content_frame)
+
         # Botón de acción opcional
         if action_button:
-            button_frame = tk.Frame(inner_frame, bg=self.colors['bg_medium'])
-            button_frame.pack(fill=tk.X, pady=(15, 0))
-            
-            action_btn = tk.Button(button_frame, 
-                                  text=action_button['text'],
-                                  bg=self.colors['accent'],
-                                  fg='white',
-                                  font=('Segoe UI', 10, 'bold'),
-                                  relief='flat',
-                                  padx=20, pady=10,
-                                  cursor='hand2',
-                                  command=action_button.get('command', lambda: None))
+            button_frame = tk.Frame(inner_frame, bg=fill)
+            button_frame.pack(fill=tk.X, pady=(12, 0), padx=(54, 0))
+
+            button_palette = dict(palette)
+            button_palette['base'] = fill
+            action_btn = self._export_button(button_frame, action_button['text'],
+                                             action_button.get('command', lambda: None),
+                                             'primary', button_palette)
             action_btn.pack(side=tk.LEFT)
-            
-            # Efectos hover para el botón
-            def on_button_enter(e):
-                action_btn.configure(bg=self.blend_colors(self.colors['accent'], '#ffffff', 0.9))
-            
-            def on_button_leave(e):
-                action_btn.configure(bg=self.colors['accent'])
-            
-            action_btn.bind('<Enter>', on_button_enter)
-            action_btn.bind('<Leave>', on_button_leave)
-        
-        # Efectos hover para toda la tarjeta - simplificados
+
+        # Efecto hover para toda la tarjeta: solo el borde
         def on_card_enter(event):
-            new_bg = self.blend_colors(self.colors['bg_medium'], '#ffffff', 0.97)
-            card_frame.configure(bg=new_bg)
-            inner_frame.configure(bg=new_bg)
-            header_frame.configure(bg=new_bg)
-            icon_frame.configure(bg=new_bg)
-            text_frame.configure(bg=new_bg)
-            content_frame.configure(bg=new_bg)
-            title_label.configure(bg=new_bg)
-            icon_canvas.configure(bg=new_bg)
-            
-            # Cambiar color del borde
-            hover_border = self.blend_colors(self.colors['accent'], new_bg, 0.6)
-            card_frame.configure(highlightbackground=hover_border)
-            
+            paint_panel(fill, border_hover)
+
         def on_card_leave(event):
-            card_frame.configure(bg=self.colors['bg_medium'])
-            inner_frame.configure(bg=self.colors['bg_medium'])
-            header_frame.configure(bg=self.colors['bg_medium'])
-            icon_frame.configure(bg=self.colors['bg_medium'])
-            text_frame.configure(bg=self.colors['bg_medium'])
-            content_frame.configure(bg=self.colors['bg_medium'])
-            title_label.configure(bg=self.colors['bg_medium'])
-            icon_canvas.configure(bg=self.colors['bg_medium'])
-            
-            # Restaurar color del borde
-            border_color = self.blend_colors(self.colors['accent'], self.colors['bg_medium'], 0.3)
-            card_frame.configure(highlightbackground=border_color)
-        
-        # Función recursiva para aplicar hover a todos los widgets hijos
-        def bind_hover_events(widget):
-            widget.bind('<Enter>', on_card_enter)
-            widget.bind('<Leave>', on_card_leave)
-            for child in widget.winfo_children():
-                if child != content_text:  # No aplicar a content_text para evitar interferir con la selección
-                    bind_hover_events(child)
-        
-        bind_hover_events(card_frame)
-        
+            try:
+                x, y = card_frame.winfo_pointerxy()
+                widget = card_frame.winfo_containing(x, y)
+            except (tk.TclError, KeyError):
+                widget = None
+            while widget is not None:
+                if widget is card_frame:
+                    return
+                widget = getattr(widget, 'master', None)
+            paint_panel(fill, border)
+
+        card_frame.bind('<Enter>', on_card_enter)
+        card_frame.bind('<Leave>', on_card_leave)
+
+        parent.__dict__.setdefault('_guide_cards', []).append((title_text.rstrip(':').rstrip(), container_frame))
         return card_frame
-    
+
     def create_professional_card(self, parent, icon, title, content, icon_bg=None):
         """Crear una tarjeta profesional para la guía"""
         if icon_bg is None:
@@ -7299,35 +7948,9 @@ class AvalonGameManager:
     
     def create_modern_guide_games_tab(self, parent):
         """Crear el contenido moderno de la pestaña Juegos"""
-        # Frame principal con scroll suave
-        canvas = tk.Canvas(parent, bg=self.colors['bg_dark'], highlightthickness=0)
-        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        scrollable_frame = tk.Frame(canvas, bg=self.colors['bg_dark'])
-        
-        scrollable_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        
-        canvas.configure(yscrollcommand=scrollbar.set)
-        
-        # Header de introducción moderno
-        intro_frame = tk.Frame(scrollable_frame, bg=self.colors['bg_dark'])
-        intro_frame.pack(fill=tk.X, pady=(30, 40), padx=30)
-        
-        intro_title = tk.Label(intro_frame,
-                              text=self.get_text('guide_games_title'),
-                              bg=self.colors['bg_dark'],
-                              fg=self.colors['text'],
-                              font=('Segoe UI', 20, 'bold'))
-        intro_title.pack(anchor='w')
-        
-        intro_subtitle = tk.Label(intro_frame,
-                                 text=self.get_text('guide_subtitle'),
-                                 bg=self.colors['bg_dark'],
-                                 fg=self.colors['text_secondary'],
-                                 font=('Segoe UI', 13))
-        intro_subtitle.pack(anchor='w', pady=(5, 0))
+        # Página desplazable con su encabezado (título y descripción)
+        canvas, scrollbar, scrollable_frame = self._guide_page(
+            parent, self.get_text('guide_games_title'), self.get_text('guide_subtitle'))
         
         # Tarjeta: Agregar juegos nuevos
         self.create_modern_card(
@@ -7356,7 +7979,7 @@ class AvalonGameManager:
             scrollable_frame,
             "⚙️",
             self.get_text('guide_features_title'),
-            self.get_text('guide_features_search_content'),
+            self.get_text('guide_features_main_content'),
             '#8b5cf6',  # Púrpura moderno
         )
         
@@ -7364,35 +7987,9 @@ class AvalonGameManager:
     
     def create_modern_guide_maps_tab(self, parent):
         """Crear el contenido moderno de la pestaña Mapas"""
-        # Frame principal con scroll
-        canvas = tk.Canvas(parent, bg=self.colors['bg_dark'], highlightthickness=0)
-        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        scrollable_frame = tk.Frame(canvas, bg=self.colors['bg_dark'])
-        
-        scrollable_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        
-        canvas.configure(yscrollcommand=scrollbar.set)
-        
-        # Header de introducción
-        intro_frame = tk.Frame(scrollable_frame, bg=self.colors['bg_dark'])
-        intro_frame.pack(fill=tk.X, pady=(30, 40), padx=30)
-        
-        intro_title = tk.Label(intro_frame,
-                              text=self.get_text('guide_maps_title'),
-                              bg=self.colors['bg_dark'],
-                              fg=self.colors['text'],
-                              font=('Segoe UI', 20, 'bold'))
-        intro_title.pack(anchor='w')
-        
-        intro_subtitle = tk.Label(intro_frame,
-                                 text=self.get_text('guide_subtitle'),
-                                 bg=self.colors['bg_dark'],
-                                 fg=self.colors['text_secondary'],
-                                 font=('Segoe UI', 13))
-        intro_subtitle.pack(anchor='w', pady=(5, 0))
+        # Página desplazable con su encabezado (título y descripción)
+        canvas, scrollbar, scrollable_frame = self._guide_page(
+            parent, self.get_text('guide_maps_title'), self.get_text('guide_subtitle'))
         
         # Tarjeta: Mapas de imagen
         self.create_modern_card(
@@ -7419,41 +8016,16 @@ class AvalonGameManager:
             self.get_text('guide_tips_maps_title'),
             self.get_text('guide_tips_maps_content'),
             '#06b6d4',  # Cian
+            variant='tip'
         )
         
         self.configure_guide_scrolling(parent, canvas, scrollbar, scrollable_frame)
     
     def create_modern_guide_features_tab(self, parent):
         """Crear el contenido moderno de la pestaña Características"""
-        # Frame principal con scroll
-        canvas = tk.Canvas(parent, bg=self.colors['bg_dark'], highlightthickness=0)
-        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        scrollable_frame = tk.Frame(canvas, bg=self.colors['bg_dark'])
-        
-        scrollable_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        
-        canvas.configure(yscrollcommand=scrollbar.set)
-        
-        # Header de introducción
-        intro_frame = tk.Frame(scrollable_frame, bg=self.colors['bg_dark'])
-        intro_frame.pack(fill=tk.X, pady=(30, 40), padx=30)
-        
-        intro_title = tk.Label(intro_frame,
-                              text=self.get_text('guide_features_title'),
-                              bg=self.colors['bg_dark'],
-                              fg=self.colors['text'],
-                              font=('Segoe UI', 20, 'bold'))
-        intro_title.pack(anchor='w')
-        
-        intro_subtitle = tk.Label(intro_frame,
-                                 text=self.get_text('guide_subtitle'),
-                                 bg=self.colors['bg_dark'],
-                                 fg=self.colors['text_secondary'],
-                                 font=('Segoe UI', 13))
-        intro_subtitle.pack(anchor='w', pady=(5, 0))
+        # Página desplazable con su encabezado (título y descripción)
+        canvas, scrollbar, scrollable_frame = self._guide_page(
+            parent, self.get_text('guide_features_title'), self.get_text('guide_subtitle'))
         
         # Tarjeta: Sistema de búsqueda
         self.create_modern_card(
@@ -7484,41 +8056,16 @@ class AvalonGameManager:
             self.get_text('guide_tips_images_title'),
             self.get_text('guide_tips_images_content'),
             '#f59e0b',  # Ámbar
+            variant='tip'
         )
         
         self.configure_guide_scrolling(parent, canvas, scrollbar, scrollable_frame)
     
     def create_modern_guide_tips_tab(self, parent):
         """Crear el contenido moderno de la pestaña Consejos"""
-        # Frame principal con scroll
-        canvas = tk.Canvas(parent, bg=self.colors['bg_dark'], highlightthickness=0)
-        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        scrollable_frame = tk.Frame(canvas, bg=self.colors['bg_dark'])
-        
-        scrollable_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        
-        canvas.configure(yscrollcommand=scrollbar.set)
-        
-        # Header de introducción
-        intro_frame = tk.Frame(scrollable_frame, bg=self.colors['bg_dark'])
-        intro_frame.pack(fill=tk.X, pady=(30, 40), padx=30)
-        
-        intro_title = tk.Label(intro_frame,
-                              text=self.get_text('guide_tips_title'),
-                              bg=self.colors['bg_dark'],
-                              fg=self.colors['text'],
-                              font=('Segoe UI', 20, 'bold'))
-        intro_title.pack(anchor='w')
-        
-        intro_subtitle = tk.Label(intro_frame,
-                                 text=self.get_text('guide_subtitle'),
-                                 bg=self.colors['bg_dark'],
-                                 fg=self.colors['text_secondary'],
-                                 font=('Segoe UI', 13))
-        intro_subtitle.pack(anchor='w', pady=(5, 0))
+        # Página desplazable con su encabezado (título y descripción)
+        canvas, scrollbar, scrollable_frame = self._guide_page(
+            parent, self.get_text('guide_tips_title'), self.get_text('guide_subtitle'))
         
         # Tarjeta: Organización eficiente
         self.create_modern_card(
@@ -7527,6 +8074,7 @@ class AvalonGameManager:
             self.get_text('guide_tips_organization_title'),
             self.get_text('guide_tips_organization_content'),
             '#3b82f6',  # Azul
+            variant='tip'
         )
         
         # Tarjeta: Mejores prácticas para imágenes
@@ -7536,6 +8084,7 @@ class AvalonGameManager:
             self.get_text('guide_tips_images_title'),
             self.get_text('guide_tips_images_content'),
             '#ef4444',  # Rojo
+            variant='tip'
         )
         
         # Tarjeta: Consejos para mapas
@@ -7545,42 +8094,17 @@ class AvalonGameManager:
             self.get_text('guide_tips_maps_title'),
             self.get_text('guide_tips_maps_content'),
             '#10b981',  # Verde
-            icon_font_size=16
+            icon_font_size=16,
+            variant='tip'
         )
         
         self.configure_guide_scrolling(parent, canvas, scrollbar, scrollable_frame)
 
     def create_modern_guide_shortcuts_tab(self, parent):
         """Crear el contenido moderno de la pestaña Atajos de Teclado"""
-        # Frame principal con scroll
-        canvas = tk.Canvas(parent, bg=self.colors['bg_dark'], highlightthickness=0)
-        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        scrollable_frame = tk.Frame(canvas, bg=self.colors['bg_dark'])
-        
-        scrollable_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        
-        canvas.configure(yscrollcommand=scrollbar.set)
-        
-        # Header de introducción
-        intro_frame = tk.Frame(scrollable_frame, bg=self.colors['bg_dark'])
-        intro_frame.pack(fill=tk.X, pady=(30, 40), padx=30)
-        
-        intro_title = tk.Label(intro_frame,
-                              text=self.get_text('guide_shortcuts_title'),
-                              bg=self.colors['bg_dark'],
-                              fg=self.colors['text'],
-                              font=('Segoe UI', 20, 'bold'))
-        intro_title.pack(anchor='w')
-        
-        intro_subtitle = tk.Label(intro_frame,
-                                 text=self.get_text('guide_shortcuts_subtitle'),
-                                 bg=self.colors['bg_dark'],
-                                 fg=self.colors['text_secondary'],
-                                 font=('Segoe UI', 13))
-        intro_subtitle.pack(anchor='w', pady=(5, 0))
+        # Página desplazable con su encabezado (título y descripción)
+        canvas, scrollbar, scrollable_frame = self._guide_page(
+            parent, self.get_text('guide_shortcuts_title'), self.get_text('guide_shortcuts_subtitle'))
         
         # Tarjeta: Atajos principales
         self.create_modern_card(
@@ -7589,6 +8113,7 @@ class AvalonGameManager:
             self.get_text('guide_shortcuts_games_title'),
             self.get_text('guide_shortcuts_games_content'),
             '#3b82f6',  # Azul
+            variant='shortcuts'
         )
         
         # Tarjeta: Atajos de navegación
@@ -7598,6 +8123,7 @@ class AvalonGameManager:
             self.get_text('guide_shortcuts_navigation_title'),
             self.get_text('guide_shortcuts_navigation_content'),
             '#8b5cf6',  # Púrpura
+            variant='shortcuts'
         )
         
         # Tarjeta: Consejos de uso
@@ -7607,6 +8133,7 @@ class AvalonGameManager:
             self.get_text('guide_shortcuts_tips_title'),
             self.get_text('guide_shortcuts_tips_content'),
             '#10b981',  # Verde
+            variant='tip'
         )
         
         # Tarjeta: Productividad
@@ -7624,68 +8151,175 @@ class AvalonGameManager:
         
         self.configure_guide_scrolling(parent, canvas, scrollbar, scrollable_frame)
 
+    # --- Presentación de la ventana de Configuración (solo aspecto visual) -----
+    def _config_palette(self):
+        """Colores de Configuración derivados del tema activo (sobre la paleta de la guía)."""
+        palette = dict(self._guide_palette())
+        text = palette['text']
+        field = palette['base']
+        palette.update({
+            'field': field,
+            'field_hover': self.blend_colors(text, field, 0.05),
+            'field_border': palette['border'],
+            'field_border_hover': palette['border_hover'],
+        })
+        # Botones secundarios dentro de las tarjetas: relleno propio para distinguirse
+        palette['card_button'] = dict(palette, base=palette['surface'],
+                                      surface=self.blend_colors(text, palette['surface'], 0.07),
+                                      surface_hover=self.blend_colors(text, palette['surface'], 0.13))
+        return palette
+
+    def _config_wrap(self, frame, *labels, margin=0):
+        """Ajustar el ancho de línea de las etiquetas al de su contenedor."""
+        def fit(event):
+            wrap = max(120, event.width - margin)
+            for label in labels:
+                if int(label.cget('wraplength')) != wrap:
+                    label.configure(wraplength=wrap)
+        frame.bind('<Configure>', fit, add='+')
+
+    def _config_field(self, parent, palette, background):
+        """Campo redondeado (borde fino) con estados normal, hover y foco."""
+        outer, inner, paint = self._guide_panel(parent, palette['field'], palette['field_border'], background,
+                                                radius=8)
+        state = {'hover': False, 'focus': False}
+
+        def refresh():
+            if state['focus']:
+                border = palette['accent']
+            elif state['hover']:
+                border = palette['field_border_hover']
+            else:
+                border = palette['field_border']
+            try:
+                paint(palette['field'], border)
+            except tk.TclError:
+                pass
+
+        def watch(widget):
+            def on_enter(event):
+                state['hover'] = True
+                refresh()
+
+            def on_leave(event):
+                state['hover'] = False
+                refresh()
+
+            def on_focus_in(event):
+                state['focus'] = True
+                refresh()
+
+            def on_focus_out(event):
+                state['focus'] = False
+                refresh()
+
+            widget.bind('<Enter>', on_enter, add='+')
+            widget.bind('<Leave>', on_leave, add='+')
+            widget.bind('<FocusIn>', on_focus_in, add='+')
+            widget.bind('<FocusOut>', on_focus_out, add='+')
+
+        return outer, inner, watch
+
+    def _config_style_combobox(self, combo, palette):
+        """Lista desplegable del combo con los colores del tema (solo este combo)."""
+        combo.configure(font=(self.ui_font_family, 10))
+        try:
+            popdown = combo.tk.eval(f'ttk::combobox::PopdownWindow {combo}')
+            listbox = f'{popdown}.f.l'
+            combo.tk.call(listbox, 'configure',
+                          '-background', palette['surface'],
+                          '-foreground', palette['text'],
+                          '-selectbackground', palette['accent'],
+                          '-selectforeground', palette['on_accent'],
+                          '-font', (self.ui_font_family, 10),
+                          '-borderwidth', 0,
+                          '-highlightthickness', 0,
+                          '-activestyle', 'none')
+            combo.tk.call(f'{popdown}.f', 'configure', '-background', palette['border'])
+        except tk.TclError:
+            pass
+
+    def _config_theme_choices(self):
+        """Los 10 temas de AVILON con su nombre en el idioma actual."""
+        return [(code, self.get_text(f'theme_{code}')) for code in (
+            'slate', 'dark', 'light', 'blue', 'green',
+            'cyberpunk', 'gaming_rgb', 'retro_arcade', 'midnight_gaming', 'esports')]
+
     def show_config_dialog(self):
         """Mostrar ventana de configuración con diseño profesional"""
+        palette = self._config_palette()
+        card_fill = palette['surface']
         config_window = tk.Toplevel(self.root)
         config_window.withdraw()  # Ocultar la ventana inicialmente
         config_window.title(self.get_text('config_title'))
         center_window_on_primary_monitor(config_window, 780, 820)
-        config_window.configure(bg=self.colors['bg_dark'])
+        config_window.configure(bg=palette['base'])
         config_window.resizable(True, True)  # Permitir redimensionar para mayor flexibilidad
         self.apply_window_icon(config_window)
-        
+
         # Centrar la ventana
         config_window.transient(self.root)
-        
-        main_frame = tk.Frame(config_window, bg=self.colors['bg_dark'])
-        main_frame.pack(fill=tk.BOTH, expand=True, padx=24, pady=22)
-        
-        header_frame = tk.Frame(main_frame, bg=self.colors['bg_dark'])
-        header_frame.pack(fill=tk.X, pady=(0, 14))
+
+        main_frame = tk.Frame(config_window, bg=palette['base'])
+        main_frame.pack(fill=tk.BOTH, expand=True, padx=28, pady=(22, 18))
+
+        # Cabecera: icono y título alineados a la izquierda
+        header_frame = tk.Frame(main_frame, bg=palette['base'])
+        header_frame.pack(fill=tk.X, pady=(0, 16))
+        self._guide_icon_tile(header_frame, "⚙️", palette, palette['base'], size=46, font_size=20).pack(
+            side=tk.LEFT, padx=(0, 14))
 
         title_label = tk.Label(header_frame,
-                              text=self.get_text('config_title'), 
-                              bg=self.colors['bg_dark'],
-                              fg=self.colors['text_primary'],
-                              font=('Segoe UI', 23, 'bold'))
-        title_label.pack(anchor='center', pady=(4, 0))
-        
-        separator1 = tk.Frame(main_frame, bg=self.colors['bg_light'], height=1)
-        separator1.pack(fill=tk.X, pady=(0, 14))
+                              text=self.get_text('config_title'),
+                              bg=palette['base'],
+                              fg=palette['text'],
+                              font=(self.ui_font_family, 20, 'bold'),
+                              anchor='w')
+        title_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        separator1 = tk.Frame(main_frame, bg=palette['separator'], height=1)
+        separator1.pack(fill=tk.X, pady=(0, 16))
 
         settings_style = ttk.Style(config_window)
         settings_style.configure(
             'Settings.TCombobox',
-            fieldbackground=self.colors['bg_dark'],
-            background=self.colors['bg_medium'],
-            foreground=self.colors['text_primary'],
-            arrowcolor=self.colors['accent'],
-            bordercolor=self.colors['bg_light'],
-            lightcolor=self.colors['bg_light'],
-            darkcolor=self.colors['bg_dark'],
-            padding=(10, 8),
-            font=('Segoe UI', 10),
+            fieldbackground=palette['field'],
+            background=palette['field'],
+            foreground=palette['text'],
+            arrowcolor=palette['accent'],
+            bordercolor=palette['field'],
+            lightcolor=palette['field'],
+            darkcolor=palette['field'],
+            arrowsize=14,
+            padding=(8, 6),
+            font=(self.ui_font_family, 10),
         )
         settings_style.map(
             'Settings.TCombobox',
-            fieldbackground=[('readonly', self.colors['bg_dark'])],
-            foreground=[('readonly', self.colors['text_primary'])],
-            selectbackground=[('readonly', self.colors['bg_dark'])],
-            selectforeground=[('readonly', self.colors['text_primary'])],
+            fieldbackground=[('readonly', palette['field'])],
+            background=[('pressed', palette['field']), ('active', palette['field']), ('readonly', palette['field'])],
+            foreground=[('readonly', palette['text'])],
+            selectbackground=[('readonly', palette['field'])],
+            selectforeground=[('readonly', palette['text'])],
+            bordercolor=[('focus', palette['field']), ('active', palette['field'])],
+            lightcolor=[('focus', palette['field']), ('active', palette['field'])],
+            darkcolor=[('focus', palette['field']), ('active', palette['field'])],
+            arrowcolor=[('pressed', palette['text']), ('active', palette['text'])],
         )
 
-        settings_area = tk.Frame(main_frame, bg=self.colors['bg_dark'])
+        settings_area = tk.Frame(main_frame, bg=palette['base'])
         settings_area.pack(fill=tk.BOTH, expand=True)
         settings_canvas = tk.Canvas(
             settings_area,
-            bg=self.colors['bg_dark'],
+            bg=palette['base'],
             highlightthickness=0,
             bd=0,
         )
-        settings_scrollbar = ttk.Scrollbar(
-            settings_area, orient=tk.VERTICAL, command=settings_canvas.yview
+        settings_scrollbar = GuideScrollbar(
+            settings_area, settings_canvas.yview, palette['base'],
+            palette['scroll_thumb'], palette['scroll_thumb_hover']
         )
-        settings_content = tk.Frame(settings_canvas, bg=self.colors['bg_dark'])
+        settings_content = tk.Frame(settings_canvas, bg=palette['base'])
         settings_content.bind(
             '<Configure>',
             lambda _event: settings_canvas.configure(
@@ -7703,11 +8337,11 @@ class AvalonGameManager:
             ),
         )
         settings_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        settings_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        
+        settings_scrollbar.pack(side=tk.RIGHT, fill=tk.Y, padx=(6, 0))
+
         # === SECCIÓN DE IDIOMA ===
         language_card = self.create_config_card(settings_content)
-        
+
         # Combobox para seleccionar idioma
         languages = [
             ('es', self.get_text('spanish')),
@@ -7721,20 +8355,23 @@ class AvalonGameManager:
             ('ja', self.get_text('japanese')),
             ('zh', self.get_text('chinese'))
         ]
-        
+
         # Variable para almacenar solo el código del idioma
         self.temp_language = tk.StringVar(value=self.current_language)
-        
-        language_combo = ttk.Combobox(language_card,
+
+        language_field, language_field_inner, watch_language = self._config_field(language_card, palette, card_fill)
+        language_combo = ttk.Combobox(language_field_inner,
                                      state='readonly',
                                      width=25,
                                      style='Settings.TCombobox')
-        
+        self._config_style_combobox(language_combo, palette)
+        watch_language(language_combo)
+
         # Configurar valores y selección actual
         lang_display_values = {lang[0]: lang[1] for lang in languages}
         language_combo['values'] = list(lang_display_values.values())
         language_combo.set(lang_display_values.get(self.current_language, self.get_text('spanish')))
-        
+
         # Manejar cambio de selección de idioma
         def on_language_change(event):
             selected_display = language_combo.get()
@@ -7742,66 +8379,57 @@ class AvalonGameManager:
                 if display == selected_display:
                     self.temp_language.set(code)
                     break
-        
+
         language_combo.bind('<<ComboboxSelected>>', on_language_change)
-        language_icon = tk.Label(
-            language_card,
-            text='🌐',
-            bg=self.colors['accent'],
-            fg='white',
-            font=('Segoe UI', 16, 'bold'),
-            width=3,
-            height=1,
-        )
-        language_icon.pack(side=tk.LEFT, padx=(14, 0), pady=12, ipady=5)
-        language_info = tk.Frame(language_card, bg=self.colors['bg_light'])
-        language_info.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(12, 12), pady=12)
-        tk.Label(
+        language_icon = self._guide_icon_tile(language_card, '🌐', palette, card_fill, size=42, font_size=17)
+        language_icon.pack(side=tk.LEFT, anchor='n', padx=(0, 14), pady=2)
+        language_info = tk.Frame(language_card, bg=card_fill)
+        language_info.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 14))
+        language_title = tk.Label(
             language_info,
             text=self.get_text('language_label'),
-            bg=self.colors['bg_light'],
-            fg=self.colors['text_primary'],
-            font=('Segoe UI', 11, 'bold'),
-        ).pack(anchor='w')
-        tk.Label(
+            bg=card_fill,
+            fg=palette['text'],
+            font=(self.ui_font_family, 12, 'bold'),
+            anchor='w', justify='left',
+        )
+        language_title.pack(fill=tk.X, anchor='w')
+        language_desc = tk.Label(
             language_info,
             text=self.get_text('config_section_language_desc'),
-            bg=self.colors['bg_light'],
-            fg=self.colors['text_secondary'],
-            font=('Segoe UI', 9),
-        ).pack(anchor='w', pady=(3, 0))
-        language_combo.pack(side=tk.RIGHT, padx=14, pady=12)
+            bg=card_fill,
+            fg=palette['muted'],
+            font=(self.ui_font_family, 10),
+            anchor='w', justify='left',
+        )
+        language_desc.pack(fill=tk.X, anchor='w', pady=(3, 0))
+        self._config_wrap(language_info, language_title, language_desc)
+        language_combo.pack(fill=tk.X, padx=2, pady=1)
+        language_field.pack(side=tk.RIGHT, anchor='center')
+        language_field.pack_configure(before=language_icon)
 
         # === SECCIÓN DE TEMA ===
         theme_card = self.create_config_card(settings_content)
 
         # Combobox para seleccionar tema
-        themes = [
-            ('slate', self.get_text('theme_slate')),
-            ('dark', self.get_text('theme_dark')),
-            ('light', self.get_text('theme_light')),
-            ('blue', self.get_text('theme_blue')),
-            ('green', self.get_text('theme_green')),
-            ('cyberpunk', self.get_text('theme_cyberpunk')),
-            ('gaming_rgb', self.get_text('theme_gaming_rgb')),
-            ('retro_arcade', self.get_text('theme_retro_arcade')),
-            ('midnight_gaming', self.get_text('theme_midnight_gaming')),
-            ('esports', self.get_text('theme_esports'))
-        ]
-        
+        themes = self._config_theme_choices()
+
         # Variable para almacenar solo el código del tema
         self.temp_theme = tk.StringVar(value=self.current_theme)
-        
-        theme_combo = ttk.Combobox(theme_card,
+
+        theme_field, theme_field_inner, watch_theme = self._config_field(theme_card, palette, card_fill)
+        theme_combo = ttk.Combobox(theme_field_inner,
                                   state='readonly',
                                   width=25,
                                   style='Settings.TCombobox')
-        
+        self._config_style_combobox(theme_combo, palette)
+        watch_theme(theme_combo)
+
         # Configurar valores y selección actual
         theme_display_values = {theme[0]: theme[1] for theme in themes}
         theme_combo['values'] = list(theme_display_values.values())
         theme_combo.set(theme_display_values.get(self.current_theme, self.get_text('theme_slate')))
-        
+
         # Manejar cambio de selección de tema
         def on_theme_change(event):
             selected_display = theme_combo.get()
@@ -7809,77 +8437,93 @@ class AvalonGameManager:
                 if display == selected_display:
                     self.temp_theme.set(code)
                     break
-        
+
         theme_combo.bind('<<ComboboxSelected>>', on_theme_change)
-        theme_icon = tk.Label(
-            theme_card,
-            text='🎨',
-            bg=self.colors['accent'],
-            fg='white',
-            font=('Segoe UI', 15, 'bold'),
-            width=3,
-            height=1,
-        )
-        theme_icon.pack(side=tk.LEFT, padx=(14, 0), pady=12, ipady=5)
-        theme_info = tk.Frame(theme_card, bg=self.colors['bg_light'])
-        theme_info.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(12, 12), pady=12)
-        tk.Label(
+        theme_icon = self._guide_icon_tile(theme_card, '🎨', palette, card_fill, size=42, font_size=17)
+        theme_icon.pack(side=tk.LEFT, anchor='n', padx=(0, 14), pady=2)
+        theme_info = tk.Frame(theme_card, bg=card_fill)
+        theme_info.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 14))
+        theme_title = tk.Label(
             theme_info,
             text=self.get_text('theme_label'),
-            bg=self.colors['bg_light'],
-            fg=self.colors['text_primary'],
-            font=('Segoe UI', 11, 'bold'),
-        ).pack(anchor='w')
-        tk.Label(
+            bg=card_fill,
+            fg=palette['text'],
+            font=(self.ui_font_family, 12, 'bold'),
+            anchor='w', justify='left',
+        )
+        theme_title.pack(fill=tk.X, anchor='w')
+        theme_desc = tk.Label(
             theme_info,
             text=self.get_text('config_section_theme_desc'),
-            bg=self.colors['bg_light'],
-            fg=self.colors['text_secondary'],
-            font=('Segoe UI', 9),
-        ).pack(anchor='w', pady=(3, 0))
-        theme_combo.pack(side=tk.RIGHT, padx=14, pady=12)
-        
+            bg=card_fill,
+            fg=palette['muted'],
+            font=(self.ui_font_family, 10),
+            anchor='w', justify='left',
+        )
+        theme_desc.pack(fill=tk.X, anchor='w', pady=(3, 0))
+        self._config_wrap(theme_info, theme_title, theme_desc)
+        theme_combo.pack(fill=tk.X, padx=2, pady=1)
+        theme_field.pack(side=tk.RIGHT, anchor='center')
+        theme_field.pack_configure(before=theme_icon)
+
         # === SECCIÓN DE INICIO AUTOMÁTICO ===
         self.create_config_section(settings_content, "🚀", self.get_text('startup_label'),
                                   self.get_text('config_section_startup_desc'))
-        
+
         startup_card = self.create_config_card(settings_content)
-        
+
         # Variable para el checkbox del inicio automático
         actual_startup_status = self.check_startup_status()
         self.temp_startup = tk.BooleanVar(value=actual_startup_status)
-        
+
         # Frame contenedor para el checkbox con hover mejorado
-        startup_option_frame = tk.Frame(startup_card, bg=self.colors['bg_light'])
-        startup_option_frame.pack(fill=tk.X, padx=12, pady=10)
-        
-        # CHECKBOX con diseño integrado
+        startup_option_frame = tk.Frame(startup_card, bg=card_fill)
+        startup_option_frame.pack(fill=tk.X)
+
+        # CHECKBOX con diseño integrado (casilla dibujada, marcada con el acento)
+        def spaced(photo):
+            # Margen transparente a la derecha de la casilla, para separarla del texto
+            image = ImageTk.getimage(photo)
+            wider = Image.new('RGBA', (image.width + 10, image.height), (0, 0, 0, 0))
+            wider.paste(image, (0, 0))
+            return ImageTk.PhotoImage(wider, master=self.root)
+
+        unchecked_photo, checked_photo = (spaced(photo) for photo in self._export_checkbox_photos(palette))
         startup_checkbox = tk.Checkbutton(startup_option_frame,
                                          text=self.get_text('startup_auto_start_label'),
                                          variable=self.temp_startup,
-                                         bg=self.colors['bg_light'],
-                                         fg=self.colors['text_primary'],
-                                         selectcolor=self.colors['accent'],
-                                         activebackground=self.colors['bg_light'],
-                                         activeforeground=self.colors['text_primary'],
-                                         font=('Segoe UI', 11, 'bold'),
+                                         image=unchecked_photo,
+                                         selectimage=checked_photo,
+                                         compound='left',
+                                         indicatoron=False,
+                                         bg=card_fill,
+                                         fg=palette['text'],
+                                         selectcolor=card_fill,
+                                         activebackground=card_fill,
+                                         activeforeground=palette['accent'],
+                                         font=(self.ui_font_family, 11),
                                          relief='flat',
+                                         offrelief='flat',
+                                         overrelief='flat',
                                          borderwidth=0,
                                          highlightthickness=0,
-                                         highlightbackground=self.colors['bg_light'],
-                                         highlightcolor=self.colors['bg_light'],
-                                         padx=8,
-                                         pady=8,
+                                         highlightbackground=card_fill,
+                                         highlightcolor=card_fill,
+                                         padx=2,
+                                         pady=4,
                                          cursor='hand2',
-                                         anchor='w')
+                                         anchor='w',
+                                         justify='left')
+        startup_checkbox.image = (unchecked_photo, checked_photo)
         startup_checkbox.pack(fill=tk.X)
-        
+        self._config_wrap(startup_option_frame, startup_checkbox, margin=40)
+
         # === SECCIÓN DE ATAJOS DE TECLADO ===
         self.create_config_section(settings_content, "⌨️", self.get_text('keybinds_label') if 'keybinds_label' in self.translations.get(self.current_language, {}) else 'Atajos de teclado',
                                   self.get_text('keybinds_desc') if 'keybinds_desc' in self.translations.get(self.current_language, {}) else 'Personaliza los atajos de teclado')
-        
+
         keybinds_card = self.create_config_card(settings_content)
-        
+
         keybinds_descriptions = {
             'add_game': self.get_text('add_game_label'),
             'config': self.get_text('config_menu'),
@@ -7890,127 +8534,79 @@ class AvalonGameManager:
             'favorites': self.get_text('favorites_label'),
             'exit': self.get_text('exit_menu')
         }
-        
+
         self.temp_keybinds = {}
-        
-        keybind_widgets = tk.Frame(keybinds_card, bg=self.colors['bg_light'])
-        keybind_widgets.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
-        
-        header_frame = tk.Frame(keybind_widgets, bg=self.colors['bg_light'])
-        header_frame.pack(fill=tk.X, pady=(0, 10))
+
+        keybind_widgets = tk.Frame(keybinds_card, bg=card_fill)
+        keybind_widgets.pack(fill=tk.BOTH, expand=True)
+
+        header_frame = tk.Frame(keybind_widgets, bg=card_fill)
+        header_frame.pack(fill=tk.X, pady=(0, 8))
         header_frame.grid_columnconfigure(0, weight=1)
         header_frame.grid_columnconfigure(1, weight=0)
-        
-        header_label = tk.Label(header_frame, text=self.get_text('keybinds_label'), bg=self.colors['bg_light'], fg=self.colors['text_secondary'], font=('Segoe UI', 9, 'bold'))
-        header_label.grid(row=0, column=0, sticky='w', padx=5)
-        
-        header_command = tk.Label(header_frame, text=self.get_text('command'), bg=self.colors['bg_light'], fg=self.colors['text_secondary'], font=('Segoe UI', 9, 'bold'))
+
+        header_label = tk.Label(header_frame, text=self.get_text('keybinds_label'), bg=card_fill, fg=palette['muted'], font=(self.ui_font_family, 9, 'bold'))
+        header_label.grid(row=0, column=0, sticky='w', padx=(2, 5))
+
+        header_command = tk.Label(header_frame, text=self.get_text('command'), bg=card_fill, fg=palette['muted'], font=(self.ui_font_family, 9, 'bold'))
         header_command.grid(row=0, column=1, sticky='e', padx=8)
-        
-        reset_keybinds_btn = tk.Button(header_frame, 
-                                      text='↻',
-                                      bg=self.colors['bg_medium'],
-                                      fg='white',
-                                      font=('Segoe UI', 11, 'bold'),
-                                      relief='flat',
-                                      borderwidth=0,
-                                      padx=12,
-                                      pady=5,
-                                      cursor='hand2',
-                                      command=lambda: self.reset_keybinds_to_default(self.temp_keybinds),
-                                      activebackground=self.colors.get('accent_hover', self.colors['accent']),
-                                      activeforeground='white')
-        reset_keybinds_btn.grid(row=0, column=2, padx=5)
-        
-        for key_id, desc in keybinds_descriptions.items():
+
+        reset_keybinds_btn = self._export_button(header_frame, '↻',
+                                                 lambda: self.reset_keybinds_to_default(self.temp_keybinds),
+                                                 'secondary', palette['card_button'],
+                                                 height=32, min_width=36, font_size=12, text_padding=20)
+        reset_keybinds_btn.grid(row=0, column=2, padx=(5, 0))
+
+        for index, (key_id, desc) in enumerate(keybinds_descriptions.items()):
+            tk.Frame(keybind_widgets, bg=palette['separator'], height=1).pack(fill=tk.X)
             keybind_row = tk.Frame(
                 keybind_widgets,
-                bg=self.colors['bg_medium'],
-                highlightthickness=1,
-                highlightbackground=self.colors['bg_light'],
+                bg=card_fill,
+                highlightthickness=0,
             )
-            keybind_row.pack(fill=tk.X, pady=4)
+            keybind_row.pack(fill=tk.X)
             keybind_row.grid_columnconfigure(0, weight=1)
-            
-            label = tk.Label(keybind_row, text=desc, bg=self.colors['bg_medium'], fg=self.colors['text_primary'], font=('Segoe UI', 10), anchor='w')
-            label.grid(row=0, column=0, sticky='ew', padx=10, pady=8)
-            
+
+            label = tk.Label(keybind_row, text=desc, bg=card_fill, fg=palette['text'], font=(self.ui_font_family, 10), anchor='w', justify='left')
+            label.grid(row=0, column=0, sticky='ew', padx=(2, 10), pady=9)
+
             self.temp_keybinds[key_id] = tk.StringVar(value=self.keybinds.get(key_id, self.default_keybinds.get(key_id, '')))
-            
-            entry = tk.Entry(keybind_row, textvariable=self.temp_keybinds[key_id], bg=self.colors['bg_dark'], fg=self.colors['accent'], font=('Segoe UI', 10, 'bold'), state='readonly', relief='flat', borderwidth=0, width=18, justify='center', readonlybackground=self.colors['bg_dark'])
-            entry.grid(row=0, column=1, padx=5, pady=8)
-            
-            capture_btn = tk.Button(keybind_row, 
-                                   text=self.get_text('capture_button'),
-                                   bg=self.colors['accent'],
-                                   fg='white',
-                                   font=('Segoe UI', 9, 'bold'),
-                                   relief='flat',
-                                   borderwidth=0,
-                                   padx=14,
-                                   pady=6,
-                                   cursor='hand2',
-                                   command=lambda k=key_id: self.capture_keybind_dialog(k, config_window),
-                                   activebackground=self.colors.get('accent_hover', self.colors['accent']),
-                                   activeforeground='white')
-            capture_btn.grid(row=0, column=2, padx=5, pady=8)
-        
-        button_container = tk.Frame(main_frame, bg=self.colors['bg_dark'])
-        button_container.pack(side=tk.BOTTOM, fill=tk.X, pady=(14, 0))
-        tk.Frame(button_container, bg=self.colors['bg_light'], height=1).pack(
-            side=tk.TOP, fill=tk.X, pady=(0, 12)
+
+            key_field, key_field_inner, watch_key = self._config_field(keybind_row, palette, card_fill)
+            entry = tk.Entry(key_field_inner, textvariable=self.temp_keybinds[key_id], bg=palette['field'], fg=palette['text'], font=(self.ui_font_family, 10, 'bold'), state='readonly', relief='flat', borderwidth=0, highlightthickness=0, width=18, justify='center', readonlybackground=palette['field'], selectbackground=palette['accent'], selectforeground=palette['on_accent'])
+            entry.pack(fill=tk.X, padx=2, pady=2)
+            watch_key(entry)
+            key_field.grid(row=0, column=1, padx=5, pady=8)
+
+            capture_btn = self._export_button(keybind_row, self.get_text('capture_button'),
+                                              lambda k=key_id: self.capture_keybind_dialog(k, config_window),
+                                              'secondary', palette['card_button'],
+                                              height=32, min_width=0, font_size=9, text_padding=28)
+            capture_btn.grid(row=0, column=2, padx=(5, 0), pady=8)
+
+        button_container = tk.Frame(main_frame, bg=palette['base'])
+        # El pie se reserva antes que el área desplazable para que siempre quepa
+        button_container.pack(side=tk.BOTTOM, fill=tk.X, pady=(16, 0), before=settings_area)
+        tk.Frame(button_container, bg=palette['separator'], height=1).pack(
+            side=tk.TOP, fill=tk.X, pady=(0, 14)
         )
-        
-        # BOTÓN CANCELAR - más pequeño
-        cancel_btn = tk.Button(button_container,
-                              text=self.get_text('cancel'),
-                              bg=self.colors['bg_medium'],
-                              fg=self.colors['text_primary'],
-                              font=('Segoe UI', 10, 'bold'),
-                              relief='flat',
-                              borderwidth=0,
-                              padx=18,
-                              pady=9,
-                              cursor='hand2',
-                              command=config_window.destroy)
+
+        # BOTÓN CANCELAR - secundario redondeado
+        cancel_btn = self._export_button(button_container, self.get_text('cancel'),
+                                         config_window.destroy, 'secondary', palette,
+                                         min_width=120)
         cancel_btn.pack(side=tk.RIGHT, padx=(10, 0))
-        
-        # BOTÓN GUARDAR CAMBIOS - más pequeño
-        save_btn = tk.Button(button_container,
-                            text=self.get_text('save_changes'),
-                            bg=self.colors['accent'],
-                            fg='white',
-                            font=('Segoe UI', 10, 'bold'),
-                            relief='flat',
-                            borderwidth=0,
-                            padx=22,
-                            pady=9,
-                            cursor='hand2',
-                            command=lambda: self.apply_config_changes(config_window, language_combo, theme_combo, 
+
+        # BOTÓN GUARDAR CAMBIOS - principal redondeado
+        save_btn = self._export_button(button_container, self.get_text('save_changes'),
+                                       lambda: self.apply_config_changes(config_window, language_combo, theme_combo,
                                                                    lang_display_values, theme_display_values,
                                                                    title_label,
-                                                            save_btn, cancel_btn))
+                                                            save_btn, cancel_btn),
+                                       'primary', palette, min_width=150)
         save_btn.pack(side=tk.RIGHT)
-               
-        # Efectos hover para los botones rediseñados
-        def on_save_enter(event):
-            save_btn.configure(bg=self.colors['accent_hover'] if 'accent_hover' in self.colors else '#0056b3')
-        
-        def on_save_leave(event):
-            save_btn.configure(bg=self.colors['accent'])
-        
-        def on_cancel_enter(event):
-            cancel_btn.configure(bg=self.colors['bg_light'])
-        
-        def on_cancel_leave(event):
-            cancel_btn.configure(bg=self.colors['bg_medium'])
-        
-        # Binding de eventos
-        save_btn.bind('<Enter>', on_save_enter)
-        save_btn.bind('<Leave>', on_save_leave)
-        
-        cancel_btn.bind('<Enter>', on_cancel_enter)
-        cancel_btn.bind('<Leave>', on_cancel_leave)
+
+        # Los estados normal, hover y pulsado de los botones los gestiona _export_button
 
         def scroll_settings(event):
             units = mousewheel_units(event)
@@ -8029,20 +8625,20 @@ class AvalonGameManager:
         settings_canvas.bind('<MouseWheel>', scroll_settings, add='+')
         settings_canvas.bind('<Button-4>', scroll_settings, add='+')
         settings_canvas.bind('<Button-5>', scroll_settings, add='+')
-        
+
         # Bind para Enter - hacer click en guardar
         def on_enter_press(event):
-            self.apply_config_changes(config_window, language_combo, theme_combo, 
+            self.apply_config_changes(config_window, language_combo, theme_combo,
                                     lang_display_values, theme_display_values,
                                     title_label,
                                     save_btn, cancel_btn)
-        
+
         config_window.bind('<Return>', on_enter_press)
-        
+
         # Mostrar la ventana una vez que está completamente configurada
         config_window.deiconify()
         config_window.after_idle(config_window.grab_set)
-    
+
     def capture_keybind_dialog(self, key_id, parent_window):
         """Abrir diálogo para capturar combinación de teclas"""
         capture_window = tk.Toplevel(parent_window)
@@ -8136,61 +8732,53 @@ class AvalonGameManager:
     
     def create_config_section(self, parent, icon, title, description):
         """Crear una sección de configuración con título e icono"""
-        section_frame = tk.Frame(parent, bg=self.colors['bg_dark'])
-        section_frame.pack(fill=tk.X, pady=(8, 8))
+        palette = self._config_palette()
+        section_frame = tk.Frame(parent, bg=palette['base'])
+        section_frame.pack(fill=tk.X, pady=(14, 10))
         
         # Frame para el título con icono
-        title_frame = tk.Frame(section_frame, bg=self.colors['bg_dark'])
+        title_frame = tk.Frame(section_frame, bg=palette['base'])
         title_frame.pack(fill=tk.X)
         
-        # Icono
-        icon_label = tk.Label(title_frame,
-                             text=icon,
-                             bg=self.colors['accent'],
-                             fg='white',
-                             font=('Segoe UI', 14, 'bold'),
-                             width=3,
-                             height=1)
-        icon_label.pack(side=tk.LEFT, padx=(0, 12), ipady=3)
+        # Icono sobre una baldosa redondeada teñida con el acento
+        icon_label = self._guide_icon_tile(title_frame, icon, palette, palette['base'], size=34, font_size=14)
+        icon_label.pack(side=tk.LEFT, anchor='n', padx=(0, 12))
         
         # Contenedor para título y descripción
-        text_frame = tk.Frame(title_frame, bg=self.colors['bg_dark'])
+        text_frame = tk.Frame(title_frame, bg=palette['base'])
         text_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
         
         # Título
         title_label = tk.Label(text_frame,
                               text=title,
-                              bg=self.colors['bg_dark'],
-                              fg=self.colors['text_primary'],
-                              font=('Segoe UI', 11, 'bold'))
-        title_label.pack(anchor='w')
+                              bg=palette['base'],
+                              fg=palette['text'],
+                              font=(self.ui_font_family, 12, 'bold'),
+                              anchor='w', justify='left')
+        title_label.pack(fill=tk.X, anchor='w')
         
         # Descripción
         desc_label = tk.Label(text_frame,
                              text=description,
-                             bg=self.colors['bg_dark'],
-                             fg=self.colors['text_secondary'],
-                             font=('Segoe UI', 9))
-        desc_label.pack(anchor='w')
-
-        tk.Frame(section_frame, bg=self.colors['bg_light'], height=1).pack(
-            fill=tk.X, pady=(10, 0)
-        )
+                             bg=palette['base'],
+                             fg=palette['muted'],
+                             font=(self.ui_font_family, 10),
+                             anchor='w', justify='left')
+        desc_label.pack(fill=tk.X, anchor='w', pady=(2, 0))
+        self._config_wrap(text_frame, title_label, desc_label)
         
         return section_frame
     
     def create_config_card(self, parent):
         """Crear una tarjeta de configuración estilizada"""
-        card_frame = tk.Frame(
-            parent,
-            bg=self.colors['bg_light'],
-            relief='flat',
-            borderwidth=0,
-            highlightthickness=1,
-            highlightbackground=self.colors['bg_medium'],
-            highlightcolor=self.colors['bg_medium'],
-        )
-        card_frame.pack(fill=tk.X, pady=(0, 12), ipady=8)
+        palette = self._config_palette()
+        card_outer, card_inner, _paint = self._guide_panel(parent, palette['surface'], palette['border'],
+                                                           palette['base'])
+        card_outer.pack(fill=tk.X, pady=(0, 12))
+
+        # Margen interior: el contenido de la tarjeta se coloca aquí
+        card_frame = tk.Frame(card_inner, bg=palette['surface'])
+        card_frame.pack(fill=tk.BOTH, expand=True, padx=(6, 6), pady=(6, 6))
         
         return card_frame
     
@@ -8290,13 +8878,7 @@ class AvalonGameManager:
                 
                 if theme_combo and theme_display_values:
                     # Actualizar valores del combo de temas
-                    themes = [
-                        ('slate', self.get_text('theme_slate')),
-                        ('dark', self.get_text('theme_dark')),
-                        ('light', self.get_text('theme_light')),
-                        ('blue', self.get_text('theme_blue')),
-                        ('green', self.get_text('theme_green'))
-                    ]
+                    themes = self._config_theme_choices()
                     updated_theme_values = {theme[0]: theme[1] for theme in themes}
                     theme_combo['values'] = list(updated_theme_values.values())
                     theme_combo.set(updated_theme_values.get(self.current_theme, self.get_text('theme_slate')))
@@ -8634,11 +9216,60 @@ class AvalonGameManager:
         )
         logged_in = bool(self.cloud is not None and self.cloud.logged_in)
         ring = self.colors['accent'] if (selected or hovered) else None
-        images = profile_avatar_images(self, 30, logged_in, ring, background)
+        photo = self._current_profile_media().get('avatar') if logged_in else None
+        images = profile_avatar_images(self, 30, logged_in, ring, background, photo_path=photo)
         button.create_image(24, 24, image=images)
-        if logged_in:
+        if logged_in and not photo:
             button.create_text(24, 24, text=profile_initials(self.cloud.display_name),
                                fill='#D7CAAD', font=(self.ui_font_family, 10, 'bold'))
+
+    # -- Foto y portada del perfil (Supabase: profiles + avilon-media) -----------
+    def _current_profile_media(self):
+        """Imágenes del perfil de la cuenta abierta (copia local; sin red)."""
+        cloud = self.cloud
+        if cloud is None or not cloud.logged_in:
+            return {}
+        user_id = cloud.user_id
+        cached = self.__dict__.get('_profile_media_cache')
+        if not cached or cached[0] != user_id:
+            try:
+                media = cloud.profile_media(user_id)
+            except (OSError, ValueError):
+                media = {}
+            cached = (user_id, media)
+            self._profile_media_cache = cached
+        return cached[1]
+
+    def _set_profile_media(self, media, user_id):
+        """Nuevas imágenes del perfil (tras descargarlas o cambiarlas): redibujar."""
+        cloud = self.cloud
+        if cloud is None or not cloud.logged_in or cloud.user_id != user_id or media is None:
+            return
+        self._profile_media_cache = (user_id, media)
+        self._draw_profile_button()
+        self._refresh_profile_view()
+
+    def _request_profile_media(self):
+        """Traer de la nube la foto y la portada (por si cambiaron en otro equipo o en la web)."""
+        cloud = self.cloud
+        if cloud is None or not cloud.logged_in or getattr(self, '_closing', False):
+            return
+        refresh = getattr(cloud, 'refresh_profile_media', None)
+        if refresh is None or getattr(self, '_profile_media_fetching', None) == cloud.user_id:
+            return
+        user_id = cloud.user_id
+        self._profile_media_fetching = user_id
+
+        def done(media, error):
+            if getattr(self, '_profile_media_fetching', None) == user_id:
+                self._profile_media_fetching = None
+            if error is None:
+                self._set_profile_media(media, user_id)
+            elif self.cloud is not None and self.cloud.user_id == user_id:
+                print(f"No se pudieron consultar las imágenes del perfil: {error}")
+
+        if not refresh(done):
+            self._profile_media_fetching = None
 
     def show_profile_view(self):
         """Mostrar «Mi perfil» en el área de trabajo (una sola vez; si ya está, se actualiza)."""
@@ -8657,6 +9288,7 @@ class AvalonGameManager:
         self.profile_view.frame.pack(fill=tk.BOTH, expand=True)
         self._refresh_filter_button_styles()
         self._request_profile_data()
+        self._request_profile_media()
         return self.profile_view
 
     def show_library_view(self):
@@ -8766,124 +9398,76 @@ class AvalonGameManager:
         )
         self.search_toggle_button.pack(side=tk.RIGHT, anchor=tk.N, pady=(0, 8))
         
-        self.search_bar_frame = tk.Frame(container, 
-                                        bg=self.colors['bg_light'],
-                                        relief='flat',
-                                        bd=0,
-                                        highlightthickness=1,
-                                        highlightcolor=self.colors['accent'],
-                                        highlightbackground=self.colors['bg_medium'])
+        palette = self._search_palette()
+
+        # Campo con forma de píldora: el fondo (relleno y borde suavizados) es
+        # una imagen dibujada en un lienzo y los controles van encima.
+        self.search_bar_frame = tk.Canvas(container,
+                                          width=self.SEARCH_FIELD_HEIGHT * 9,
+                                          height=self.SEARCH_FIELD_HEIGHT,
+                                          bg=palette['base'],
+                                          relief='flat',
+                                          bd=0,
+                                          highlightthickness=0)
         self.search_bar_visible = False
-        
-        inner_frame = tk.Frame(self.search_bar_frame, bg=self.colors['bg_light'])
-        inner_frame.pack(padx=12, pady=8)
-        
-        # Ícono de búsqueda animado
-        self.search_icon = tk.Label(inner_frame, 
-                                   text="🔍",
-                                   bg=self.colors['bg_light'],
-                                   fg=self.colors['text_muted'],
-                                   font=(self.ui_font_family, 11))
-        self.search_icon.pack(side=tk.LEFT, padx=(0, 6))
-        
-        # Campo de entrada con estilo mejorado usando colores del tema
-        # Configurar colores específicos para cada tema con mejor contraste
-        if self.current_theme == 'light':
-            entry_bg = '#ffffff'
-            entry_fg = '#333333'
-            insert_color = '#333333'
-            select_bg = '#0078d4'
-            select_fg = '#ffffff'
-        elif self.current_theme == 'slate':
-            entry_bg = self.colors['bg_light']
-            entry_fg = self.colors['text_primary']
-            insert_color = self.colors['accent']
-            select_bg = self.colors['accent']
-            select_fg = '#0b1020'
-        elif self.current_theme == 'dark':
-            entry_bg = '#505050'  # Fondo más claro que el tema para mejor contraste
-            entry_fg = '#ffffff'  # Texto blanco
-            insert_color = '#ffffff'  # Cursor blanco
-            select_bg = '#4a9eff'
-            select_fg = '#ffffff'
-        elif self.current_theme == 'blue':
-            entry_bg = '#4f7bc7'  # Fondo más claro que el tema
-            entry_fg = '#ffffff'
-            insert_color = '#ffffff'
-            select_bg = '#60a5fa'
-            select_fg = '#ffffff'
-        elif self.current_theme == 'green':
-            entry_bg = '#0d8f6b'  # Fondo más claro que el tema
-            entry_fg = '#ffffff'
-            insert_color = '#ffffff'
-            select_bg = '#34d399'
-            select_fg = '#ffffff'
-        elif self.current_theme == 'cyberpunk':
-            entry_bg = '#000000'  # Fondo negro para cyberpunk
-            entry_fg = '#ffffff'  # Texto blanco
-            insert_color = '#ff00ff'  # Cursor magenta para el tema cyberpunk
-            select_bg = '#ff00ff'
-            select_fg = '#000000'
-        elif self.current_theme == 'gaming_rgb':
-            entry_bg = '#0d1117'  # Fondo muy oscuro para gaming rgb
-            entry_fg = '#ffffff'  # Texto blanco
-            insert_color = '#ff6b35'  # Cursor naranja acorde al tema
-            select_bg = '#ff6b35'
-            select_fg = '#ffffff'
-        elif self.current_theme == 'retro_arcade':
-            entry_bg = '#1a0033'  # Fondo muy oscuro para retro arcade
-            entry_fg = '#ffffff'  # Texto blanco
-            insert_color = '#ffff00'  # Cursor amarillo acorde al tema
-            select_bg = '#ffff00'
-            select_fg = '#1a0033'
-        elif self.current_theme == 'midnight_gaming':
-            entry_bg = '#000000'  # Fondo negro para midnight gaming
-            entry_fg = '#ffffff'  # Texto blanco
-            insert_color = '#00d4ff'  # Cursor cyan acorde al tema
-            select_bg = '#00d4ff'
-            select_fg = '#000000'
-        elif self.current_theme == 'esports':
-            entry_bg = '#0f1419'  # Fondo muy oscuro para esports
-            entry_fg = '#ffffff'
-            insert_color = '#c9aa71'  # Cursor dorado acorde al tema
-            select_bg = '#c9aa71'
-            select_fg = '#0f1419'
-        else:
-            # Fallback para cualquier tema nuevo
-            entry_bg = '#ffffff'
-            entry_fg = '#333333'
-            insert_color = '#333333'
-            select_bg = '#0078d4'
-            select_fg = '#ffffff'
-        
+        self._search_field_state = 'normal'
+        self._search_clear_hovered = False
+        self._search_field_bg_item = self.search_bar_frame.create_image(0, 0, anchor='nw')
+
+        inner_frame = tk.Frame(self.search_bar_frame, bg=palette['fill'], bd=0, highlightthickness=0)
+        self._search_inner_frame = inner_frame
+        self.search_bar_frame.create_window(self.SEARCH_FIELD_PAD_LEFT,
+                                            self.SEARCH_FIELD_HEIGHT // 2,
+                                            anchor='w', window=inner_frame)
+
+        # Lupa dibujada (suavizada), con el mismo trazo que el botón de la cabecera
+        self.search_icon = tk.Canvas(inner_frame,
+                                     width=self.SEARCH_ICON_SIZE,
+                                     height=self.SEARCH_ICON_SIZE,
+                                     bg=palette['fill'],
+                                     bd=0,
+                                     highlightthickness=0)
+        self.search_icon.pack(side=tk.LEFT, padx=(0, 8))
+
+        # Campo de entrada: mismo fondo que la píldora; cursor y selección del tema
+        insert_color, select_bg, select_fg = self._search_entry_theme_colors()
         self.search_entry = tk.Entry(inner_frame,
                                     textvariable=self.search_var,
                                     font=(self.ui_font_family, 10),
-                                    width=28,
-                                    bg=entry_bg,
-                                    fg=entry_fg,
+                                    width=36,
+                                    bg=palette['fill'],
+                                    fg=palette['text'],
                                     insertbackground=insert_color,
+                                    insertwidth=2,
                                     selectbackground=select_bg,
                                     selectforeground=select_fg,
                                     relief='flat',
                                     bd=0,
                                     highlightthickness=0)
-        self.search_entry.pack(side=tk.LEFT, padx=3)
-        
-        # Botón limpiar con efectos hover usando colores del tema
+        self.search_entry.pack(side=tk.LEFT)
+
+        # Botón limpiar: aspa discreta, sin recuadro; se resalta cuando hay texto
         self.clear_button = tk.Button(inner_frame,
-                                     text="✗",
-                                     font=(self.ui_font_family, 10, 'bold'),
-                                     bg=self.colors['bg_light'],
-                                     fg=self.colors['text_muted'],
-                                     activebackground='#ff4444',
-                                     activeforeground='white',
+                                     text="✕",
+                                     font=(self.ui_font_family, 9),
+                                     bg=palette['fill'],
+                                     fg=palette['clear_idle'],
+                                     activebackground=palette['fill'],
+                                     activeforeground=palette['focus'],
                                      relief='flat',
                                      bd=0,
+                                     highlightthickness=0,
+                                     padx=0,
+                                     pady=0,
                                      width=2,
                                      cursor='hand2',
                                      command=self.clear_search)
         self.clear_button.pack(side=tk.LEFT, padx=(6, 0))
+
+        # Solo presentación: ajustar el ancho de la píldora y el aspa al contenido
+        inner_frame.bind('<Configure>', lambda event: self._layout_search_field(), add='+')
+        self.search_var.trace_add('write', lambda *args: self._refresh_search_clear_button())
+        self.root.after_idle(self._layout_search_field)
         
         # Configurar placeholder y efectos
         self.setup_search_effects()
@@ -8913,6 +9497,192 @@ class AvalonGameManager:
             width=2,
             capstyle=tk.ROUND,
         )
+
+    # --- Presentación de la barra de búsqueda (solo aspecto visual) -------------
+    SEARCH_FIELD_HEIGHT = 36
+    SEARCH_FIELD_PAD_LEFT = 14
+    SEARCH_FIELD_PAD_RIGHT = 8
+    SEARCH_ICON_SIZE = 16
+    _SEARCH_SUPERSAMPLE = 4
+
+    @staticmethod
+    def _search_is_light(color):
+        try:
+            value = color.lstrip('#')
+            red, green, blue = (int(value[i:i + 2], 16) for i in (0, 2, 4))
+        except (AttributeError, ValueError):
+            return False
+        return (0.299 * red + 0.587 * green + 0.114 * blue) > 150
+
+    def _search_palette(self):
+        """Colores de la barra derivados del tema activo."""
+        colors = self.colors
+        base = colors.get('bg_dark', '#1a1a1a')
+        text = colors.get('text_primary', colors.get('text', '#ffffff'))
+        muted = colors.get('text_muted', text)
+        accent = colors.get('accent', text)
+        if self._search_is_light(base):
+            fill = colors.get('bg_light', '#ffffff')
+            fill_active = fill
+            border = self.blend_colors(text, base, 0.16)
+            border_hover = self.blend_colors(text, base, 0.32)
+        else:
+            fill = self.blend_colors(text, base, 0.06)
+            fill_active = self.blend_colors(text, base, 0.09)
+            border = self.blend_colors(text, base, 0.13)
+            border_hover = self.blend_colors(text, base, 0.26)
+        return {
+            'base': base,
+            'fill': fill,
+            'fill_active': fill_active,
+            'border': border,
+            'border_hover': border_hover,
+            'focus': accent,
+            'text': text,
+            'placeholder': muted,
+            'icon': muted,
+            'clear': muted,
+            'clear_idle': self.blend_colors(muted, fill, 0.4),
+        }
+
+    def _search_entry_theme_colors(self):
+        """Cursor y selección del campo de búsqueda para cada tema."""
+        theme_colors = {
+            'light': ('#333333', '#0078d4', '#ffffff'),
+            'dark': ('#ffffff', '#4a9eff', '#ffffff'),
+            'blue': ('#ffffff', '#60a5fa', '#ffffff'),
+            'green': ('#ffffff', '#34d399', '#ffffff'),
+            'cyberpunk': ('#ff00ff', '#ff00ff', '#000000'),
+            'gaming_rgb': ('#ff6b35', '#ff6b35', '#ffffff'),
+            'retro_arcade': ('#ffff00', '#ffff00', '#1a0033'),
+            'midnight_gaming': ('#00d4ff', '#00d4ff', '#000000'),
+            'esports': ('#c9aa71', '#c9aa71', '#0f1419'),
+        }
+        if self.current_theme == 'slate':
+            return self.colors['accent'], self.colors['accent'], '#0b1020'
+        return theme_colors.get(self.current_theme, ('#333333', '#0078d4', '#ffffff'))
+
+    def _search_photo(self, key, draw):
+        """PhotoImage suavizada (dibujada a mayor escala y reducida), con caché."""
+        cache = self.__dict__.setdefault('_search_image_cache', {})
+        photo = cache.get(key)
+        if photo is None:
+            if len(cache) > 48:
+                cache.clear()
+            image = draw()
+            photo = ImageTk.PhotoImage(image, master=self.root)
+            cache[key] = photo
+        return photo
+
+    def _search_field_image(self, width, height, fill, border, border_width, base):
+        def draw():
+            scale = self._SEARCH_SUPERSAMPLE
+            big = Image.new('RGB', (width * scale, height * scale), base)
+            pen = ImageDraw.Draw(big)
+            radius = height * scale // 2
+            pen.rounded_rectangle((0, 0, width * scale - 1, height * scale - 1),
+                                  radius=radius, fill=border)
+            inset = max(1, round(border_width * scale))
+            pen.rounded_rectangle((inset, inset, width * scale - 1 - inset, height * scale - 1 - inset),
+                                  radius=radius - inset, fill=fill)
+            return big.resize((width, height), Image.Resampling.LANCZOS)
+        return self._search_photo(('field', width, height, fill, border, border_width, base), draw)
+
+    def _draw_search_field_icon(self, color):
+        """Dibujar la lupa del campo con el color indicado."""
+        icon = getattr(self, 'search_icon', None)
+        if icon is None or not icon.winfo_exists():
+            return
+        background = icon.cget('bg')
+        size = self.SEARCH_ICON_SIZE
+
+        def draw():
+            scale = self._SEARCH_SUPERSAMPLE
+            big = Image.new('RGB', (size * scale, size * scale), background)
+            pen = ImageDraw.Draw(big)
+            stroke = round(1.8 * scale)
+            pen.ellipse((1.5 * scale, 1.5 * scale, 11.2 * scale, 11.2 * scale),
+                        outline=color, width=stroke)
+            start, end = 10.0 * scale, 14.4 * scale
+            pen.line((start, start, end, end), fill=color, width=stroke)
+            cap = stroke / 2
+            pen.ellipse((end - cap, end - cap, end + cap, end + cap), fill=color)
+            return big.resize((size, size), Image.Resampling.LANCZOS)
+
+        photo = self._search_photo(('icon', size, color, background), draw)
+        icon.delete('all')
+        icon.create_image(0, 0, anchor='nw', image=photo)
+        icon.image = photo
+
+    def _search_pointer_inside(self):
+        try:
+            x, y = self.root.winfo_pointerxy()
+            widget = self.root.winfo_containing(x, y)
+        except (tk.TclError, KeyError):
+            return False
+        while widget is not None:
+            if widget is self.search_bar_frame:
+                return True
+            widget = getattr(widget, 'master', None)
+        return False
+
+    def _search_has_focus(self):
+        try:
+            return self.root.focus_get() is self.search_entry
+        except (tk.TclError, KeyError):
+            return False
+
+    def _apply_search_field_state(self, state=None, border=None):
+        """Redibujar la píldora en estado normal, hover o focus."""
+        if state is not None:
+            self._search_field_state = state
+        canvas = getattr(self, 'search_bar_frame', None)
+        if canvas is None or not canvas.winfo_exists():
+            return
+        state = getattr(self, '_search_field_state', 'normal')
+        palette = self._search_palette()
+        fill = palette['fill'] if state == 'normal' else palette['fill_active']
+        if border is None:
+            border = {'hover': palette['border_hover'], 'focus': palette['focus']}.get(state, palette['border'])
+        border_width = 1.5 if border == palette['focus'] else 1.0
+        width = max(int(canvas.cget('width')), self.SEARCH_FIELD_HEIGHT)
+        canvas.configure(bg=palette['base'])
+        photo = self._search_field_image(width, self.SEARCH_FIELD_HEIGHT, fill, border,
+                                         border_width, palette['base'])
+        canvas.itemconfigure(self._search_field_bg_item, image=photo)
+        canvas.image = photo
+        for widget in (getattr(self, '_search_inner_frame', None), self.search_icon, self.search_entry):
+            if widget is not None and widget.winfo_exists():
+                widget.configure(bg=fill)
+        if self.clear_button.winfo_exists():
+            self.clear_button.configure(bg=fill, activebackground=fill, activeforeground=palette['focus'])
+        self._draw_search_field_icon(palette['focus'] if state in ('hover', 'focus') else palette['icon'])
+        self._refresh_search_clear_button()
+
+    def _layout_search_field(self):
+        """Ajustar el ancho de la píldora al contenido y redibujarla."""
+        canvas = getattr(self, 'search_bar_frame', None)
+        inner = getattr(self, '_search_inner_frame', None)
+        if canvas is None or inner is None or not canvas.winfo_exists():
+            return
+        width = inner.winfo_reqwidth() + self.SEARCH_FIELD_PAD_LEFT + self.SEARCH_FIELD_PAD_RIGHT
+        if width > self.SEARCH_FIELD_HEIGHT and int(canvas.cget('width')) != width:
+            canvas.configure(width=width)
+        self._apply_search_field_state()
+
+    def _refresh_search_clear_button(self):
+        """Aspa tenue con el campo vacío y visible cuando hay texto que borrar."""
+        button = getattr(self, 'clear_button', None)
+        if button is None or not button.winfo_exists():
+            return
+        palette = self._search_palette()
+        has_text = (not getattr(self, 'is_placeholder_active', True)
+                    and bool(self.search_entry.get()))
+        if getattr(self, '_search_clear_hovered', False):
+            color = palette['text']
+        else:
+            color = palette['clear'] if has_text else palette['clear_idle']
+        button.configure(fg=color)
 
     def open_search_bar(self):
         if not self.search_bar_visible and self.search_bar_frame.winfo_exists():
@@ -8969,139 +9739,50 @@ class AvalonGameManager:
             self.update_button.configure(bg=self.colors['bg_dark'])
 
         if hasattr(self, 'search_entry') and self.search_entry.winfo_exists():
-            # Configurar colores específicos para cada tema con mejor contraste
-            if self.current_theme == 'light':
-                entry_bg = '#ffffff'
-                entry_fg = '#333333'
-                insert_color = '#333333'
-                select_bg = '#0078d4'
-                select_fg = '#ffffff'
-            elif self.current_theme == 'slate':
-                entry_bg = self.colors['bg_light']
-                entry_fg = self.colors['text_primary']
-                insert_color = self.colors['accent']
-                select_bg = self.colors['accent']
-                select_fg = '#0b1020'
-            elif self.current_theme == 'dark':
-                entry_bg = '#505050'  # Fondo más claro que el tema para mejor contraste
-                entry_fg = '#ffffff'  # Texto blanco
-                insert_color = '#ffffff'  # Cursor blanco
-                select_bg = '#4a9eff'
-                select_fg = '#ffffff'
-            elif self.current_theme == 'blue':
-                entry_bg = '#4f7bc7'  # Fondo más claro que el tema
-                entry_fg = '#ffffff'
-                insert_color = '#ffffff'
-                select_bg = '#60a5fa'
-                select_fg = '#ffffff'
-            elif self.current_theme == 'green':
-                entry_bg = '#0d8f6b'  # Fondo más claro que el tema
-                entry_fg = '#ffffff'
-                insert_color = '#ffffff'
-                select_bg = '#34d399'
-                select_fg = '#ffffff'
-            elif self.current_theme == 'cyberpunk':
-                entry_bg = '#000000'
-                entry_fg = '#ffffff'
-                insert_color = '#ff00ff'
-                select_bg = '#ff00ff'
-                select_fg = '#000000'
-            elif self.current_theme == 'gaming_rgb':
-                entry_bg = '#0d1117'
-                entry_fg = '#ffffff'
-                insert_color = '#ff6b35'
-                select_bg = '#ff6b35'
-                select_fg = '#ffffff'
-            elif self.current_theme == 'retro_arcade':
-                entry_bg = '#1a0033'
-                entry_fg = '#ffffff'
-                insert_color = '#ffff00'
-                select_bg = '#ffff00'
-                select_fg = '#1a0033'
-            elif self.current_theme == 'midnight_gaming':
-                entry_bg = '#000000'
-                entry_fg = '#ffffff'
-                insert_color = '#00d4ff'
-                select_bg = '#00d4ff'
-                select_fg = '#000000'
-            elif self.current_theme == 'esports':
-                entry_bg = '#0f1419'
-                entry_fg = '#ffffff'
-                insert_color = '#c9aa71'
-                select_bg = '#c9aa71'
-                select_fg = '#0f1419'
-            else:
-                # Fallback para cualquier tema nuevo
-                entry_bg = '#ffffff'
-                entry_fg = '#333333'
-                insert_color = '#333333'
-                select_bg = '#0078d4'
-                select_fg = '#ffffff'
-            
-            # Aplicar los colores al campo de entrada
+            # Texto, cursor y selección según el tema (el texto de ayuda va atenuado)
+            palette = self._search_palette()
+            insert_color, select_bg, select_fg = self._search_entry_theme_colors()
             self.search_entry.configure(
-                bg=entry_bg,
-                fg=entry_fg,
+                fg=palette['placeholder'] if getattr(self, 'is_placeholder_active', False) else palette['text'],
                 insertbackground=insert_color,
                 selectbackground=select_bg,
                 selectforeground=select_fg
             )
-            
-            # Actualizar también los colores del frame de la barra de búsqueda
-            if hasattr(self, 'search_bar_frame') and self.search_bar_frame.winfo_exists():
-                self.search_bar_frame.configure(
-                    bg=self.colors['bg_light'],
-                    highlightcolor=self.colors['accent'],
-                    highlightbackground=self.colors['bg_dark']
-                )
-            
-            # Actualizar ícono de búsqueda
-            if hasattr(self, 'search_icon') and self.search_icon.winfo_exists():
-                self.search_icon.configure(
-                    bg=self.colors['bg_light'],
-                    fg=self.colors['text_muted']
-                )
-            
-            # Actualizar botón de limpiar
-            if hasattr(self, 'clear_button') and self.clear_button.winfo_exists():
-                self.clear_button.configure(
-                    bg=self.colors['bg_light'],
-                    fg=self.colors['text_muted']
-                )
+            # Píldora, lupa y botón limpiar con los colores del tema
+            self._apply_search_field_state()
     
     def setup_search_effects(self):
         """Configurar efectos visuales para la barra de búsqueda"""
         # Efectos de hover para el frame de búsqueda
         def on_search_hover_enter(event):
-            self.search_bar_frame.config(highlightcolor=self.colors['accent'], highlightbackground=self.colors['accent'])
-            self.animate_search_icon('🔍', self.colors['accent'])
-            
+            if not self._search_has_focus():
+                self._apply_search_field_state('hover')
+
         def on_search_hover_leave(event):
-            if self.search_entry != self.root.focus_get():
-                self.search_bar_frame.config(highlightcolor=self.colors['bg_dark'], highlightbackground=self.colors['bg_dark'])
-                self.animate_search_icon('🔍', self.colors['text_muted'])
-        
+            # Al pasar del lienzo al campo o al aspa el puntero sigue dentro
+            if not self._search_has_focus() and not self._search_pointer_inside():
+                self._apply_search_field_state('normal')
+
         # Efectos de focus
         def on_search_focus_enter(event):
-            self.search_bar_frame.config(highlightcolor=self.colors['accent'], highlightbackground=self.colors['accent'])
-            self.animate_search_icon('🔍', self.colors['accent'])
+            self._apply_search_field_state('focus')
             self.on_search_focus_in(event)
-            
+
         def on_search_focus_leave(event):
-            self.search_bar_frame.config(highlightcolor=self.colors['bg_dark'], highlightbackground=self.colors['bg_dark'])
-            self.animate_search_icon('🔍', self.colors['text_muted'])
+            self._apply_search_field_state('hover' if self._search_pointer_inside() else 'normal')
             self.on_search_focus_out(event)
-        
+
         # Efectos para el botón limpiar
         def on_clear_hover_enter(event):
-            self.clear_button.config(bg='#ff6666', fg='white')
-            
+            self._search_clear_hovered = True
+            self._refresh_search_clear_button()
+
         def on_clear_hover_leave(event):
-            self.clear_button.config(bg=self.colors['bg_light'], fg=self.colors['text_muted'])
-            
+            self._search_clear_hovered = False
+            self._refresh_search_clear_button()
+
         def on_clear_click(event):
-            self.clear_button.config(bg='#ff4444')
-            self.root.after(100, lambda: self.clear_button.config(bg='#ff6666'))
+            self.clear_button.config(fg=self.colors['accent'])
         
         # Manejar escritura directa (sin necesidad de hacer click primero)
         def on_key_press(event):
@@ -9143,7 +9824,8 @@ class AvalonGameManager:
         
         # Configurar placeholder inicial
         self.search_entry.insert(0, self.placeholder_text)
-        self.search_entry.config(fg=self.colors['text_muted'])
+        self.search_entry.config(fg=self._search_palette()['placeholder'])
+        self._refresh_search_clear_button()
         
         # Variable para rastrear el estado del placeholder
         self.search_focused = False
@@ -9152,16 +9834,18 @@ class AvalonGameManager:
         """Eliminar el placeholder cuando el usuario empiece a escribir"""
         if self.is_placeholder_active:
             self.search_entry.delete(0, tk.END)
-            self.search_entry.config(fg=self.colors['text'])
+            self.search_entry.config(fg=self._search_palette()['text'])
             self.is_placeholder_active = False
+            self._refresh_search_clear_button()
     
     def restore_placeholder(self):
         """Restaurar el placeholder cuando el campo esté vacío"""
         if not self.is_placeholder_active and not self.search_entry.get().strip():
             self.search_entry.delete(0, tk.END)
             self.search_entry.insert(0, self.placeholder_text)
-            self.search_entry.config(fg=self.colors['text_muted'])
+            self.search_entry.config(fg=self._search_palette()['placeholder'])
             self.is_placeholder_active = True
+            self._refresh_search_clear_button()
     
     def check_empty_field(self):
         """Verificar si el campo está vacío y restaurar placeholder si es necesario"""
@@ -9173,30 +9857,22 @@ class AvalonGameManager:
     def animate_search_icon(self, icon, color):
         """Animar el ícono de búsqueda con transición de color"""
         try:
-            self.search_icon.config(fg=color)
-            # Efecto de pulsación sutil
-            original_font = self.search_icon.cget('font')
-            if isinstance(original_font, str):
-                font_family, font_size = original_font.split()[0], int(original_font.split()[1])
-            else:
-                font_family, font_size = original_font[0], original_font[1]
-            
-            self.search_icon.config(font=(font_family, font_size + 1))
-            self.root.after(150, lambda: self.search_icon.config(font=(font_family, font_size)))
-        except:
+            self._draw_search_field_icon(color)
+        except tk.TclError:
             pass
     
     def animate_search_pulse(self):
         """Crear efecto de pulsación en la barra de búsqueda"""
-        original_bg = self.search_bar_frame.cget('highlightbackground')
-        
-        # Secuencia de colores para el efecto de pulsación usando el color de acento del tema
+        # Borde de acento durante un instante y vuelta al estado actual
         accent_color = self.colors['accent']
-        colors = [accent_color, accent_color, accent_color, original_bg, original_bg]
+        colors = [accent_color, accent_color, accent_color, None]
         
         def pulse_step(step=0):
             if step < len(colors):
-                self.search_bar_frame.config(highlightcolor=colors[step], highlightbackground=colors[step])
+                try:
+                    self._apply_search_field_state(border=colors[step])
+                except tk.TclError:
+                    return
                 self.root.after(50, lambda: pulse_step(step + 1))
         
         pulse_step()
@@ -9240,7 +9916,9 @@ class AvalonGameManager:
     
     def animate_placeholder_fade_out(self):
         """Animar desaparición del placeholder"""
-        colors = ['#666666', '#555555', '#444444', '#333333', '#222222']
+        palette = self._search_palette()
+        colors = [self.blend_colors(palette['placeholder'], palette['fill_active'], amount)
+                  for amount in (1.0, 0.75, 0.5, 0.25, 0.0)]
         
         def fade_step(step=0):
             if step < len(colors) and hasattr(self, 'search_entry'):
@@ -9254,7 +9932,9 @@ class AvalonGameManager:
     
     def animate_placeholder_fade_in(self):
         """Animar aparición del placeholder"""
-        colors = ['#222222', '#333333', '#444444', '#555555', '#666666']
+        palette = self._search_palette()
+        colors = [self.blend_colors(palette['placeholder'], palette['fill_active'], amount)
+                  for amount in (0.2, 0.4, 0.6, 0.8, 1.0)]
         
         def fade_step(step=0):
             if step < len(colors) and hasattr(self, 'search_entry'):
@@ -9268,12 +9948,9 @@ class AvalonGameManager:
     
     def animate_clear_button_press(self):
         """Animar pulsación del botón limpiar"""
-        original_bg = self.clear_button.cget('bg')
-        
-        # Secuencia de colores para simular pulsación
-        self.clear_button.config(bg='#ff4444', fg='white')
-        self.root.after(100, lambda: self.clear_button.config(bg='#ff6666'))
-        self.root.after(200, lambda: self.clear_button.config(bg=original_bg, fg='#888888'))
+        # Destello breve del aspa con el color de acento
+        self.clear_button.config(fg=self.colors['accent'])
+        self.root.after(200, self._refresh_search_clear_button)
     
     def on_search_change(self, *args):
         """Manejar cambios en el texto de búsqueda con efectos mejorados"""
@@ -9296,8 +9973,8 @@ class AvalonGameManager:
         """Efecto sutil mientras se escribe"""
         try:
             # Brillo sutil en el ícono mientras se escribe
-            self.search_icon.config(fg='#00ccff')
-            self.root.after(300, lambda: self.search_icon.config(fg='#00aaff' if self.search_focused else '#888888'))
+            self._draw_search_field_icon(self.colors['accent'])
+            self.root.after(300, self._apply_search_field_state)
         except:
             pass
     
@@ -12207,7 +12884,8 @@ def main():
     except:
         pass
     
-    splash = SplashScreen(language=language, translations=translations_temp)
+    splash = SplashScreen(language=language, translations=translations_temp,
+                          theme=config.get('theme', 'slate'))
 
     def on_splash_complete():
         """Decidir qué hacer después del splash."""

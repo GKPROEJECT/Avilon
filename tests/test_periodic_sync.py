@@ -45,6 +45,8 @@ class Server:
     def __init__(self):
         self.games = {}          # uid -> {id: fila}
         self.settings = {}       # uid -> fila
+        self.profile_rows = {}   # uid -> fila de profiles (la crea el «trigger» al consultarla)
+        self.media_columns = True  # False: servidor sin la migración 003 (sin avatar_path/banner_path)
         self.files = {}          # clave -> bytes
         self.requests = []       # (uid, método, ruta con consulta)
         self.down = False        # sin conexión
@@ -157,6 +159,30 @@ class Client(ac.SupabaseClient):
             stored["updated_at"] = server.touch()
             server.settings[uid] = stored
             return None
+        if path.startswith("/rest/v1/profiles"):
+            # RLS de profiles: cada cuenta solo ve y cambia SU fila; las rutas
+            # de imagen deben estar en su carpeta (restricciones de la migración 003).
+            if not server.media_columns and ("avatar_path" in path or (body and "avatar_path" in body)
+                                             or "banner_path" in path or (body and "banner_path" in body)):
+                raise ac.CloudError("42703", "column profiles.avatar_path does not exist", 400)
+            row_id = re.search(r"id=eq\.([0-9a-f-]+)", path).group(1)
+            row = server.profile_rows.setdefault(uid, {"id": uid, "username": f"user_{uid[:4]}", "avatar_path": None,
+                                                   "banner_path": None, "media_updated_at": None})
+            if row_id != uid:
+                return []        # la fila de otra cuenta no es visible
+            if method == "GET":
+                return [project(row)]
+            if method == "PATCH":
+                for column, value in body.items():
+                    if column not in ("avatar_path", "banner_path"):
+                        raise ac.CloudError("42501", f"permission denied for column {column}", 403)
+                    kind = column.split("_")[0]
+                    if value is not None and not re.match(
+                            rf"^{uid}/profile/{kind}-[A-Za-z0-9_-]{{1,64}}\.(webp|png|jpe?g)$", value):
+                        raise ac.CloudError("23514", "new row violates check constraint", 400)
+                row.update(body)
+                row["media_updated_at"] = server.touch()
+                return [project(row)]
         if path.startswith("/storage/v1/object/avilon-media/"):
             key = urllib.parse.unquote(path.split("avilon-media/", 1)[1])
             if not key.startswith(uid + "/"):
@@ -176,6 +202,8 @@ class Client(ac.SupabaseClient):
         uid = self.uid_of(token)
         if not key.startswith(uid + "/"):
             raise ac.CloudError("403", "carpeta de otra cuenta", 403)
+        if key not in self.server.files:
+            raise ac.CloudError("not_found", "Object not found", 404)
         return self.server.files[key]
 
 

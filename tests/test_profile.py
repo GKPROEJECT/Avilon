@@ -473,7 +473,8 @@ class ProfileAppTests(unittest.TestCase):
         self.pump(0.4)
         texts = widget_texts(self.view().frame)
         self.assert_no_sync_state([t for t in texts if t not in ("Pendiente de verificar",)])
-        self.assertEqual(sorted(self.view().buttons), ["delete_account", "logout"])
+        # Solo acciones de la cuenta y de edición de la foto/portada; nada de sincronización.
+        self.assertEqual(sorted(self.view().buttons), ["change_banner", "change_photo", "delete_account", "logout"])
         # Aunque haya errores y pendientes internos, el perfil no los muestra.
         for status in ("error", "partial", "syncing", "expired"):
             self.cloud.issues = [{"kind": "cover", "direction": "upload", "game": "Hades", "reason": "temporary"}] * 3

@@ -44,6 +44,19 @@ SUPABASE_ANON_KEY = os.environ.get(
 STORAGE_BUCKET = "avilon-media"
 GAMES_TABLE = "games"
 SETTINGS_TABLE = "user_settings"
+PROFILES_TABLE = "profiles"
+# Imágenes del perfil (foto y portada).  Se guardan en el mismo bucket que las
+# portadas de los juegos, dentro de la carpeta de la cuenta:
+#     avilon-media/<uuid>/profile/<tipo>-<sha256[:24]>.<ext>
+# y la tabla profiles guarda solo la ruta (avatar_path / banner_path).  Ver
+# supabase/PROFILE_MEDIA.md: la web usa exactamente los mismos campos.
+PROFILE_MEDIA_KINDS = ("avatar", "banner")
+PROFILE_MEDIA_FOLDER = "profile"
+PROFILE_MEDIA_TYPES = {".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+PROFILE_MEDIA_MAX_BYTES = 5 * 1024 * 1024     # imagen ya procesada (≈ 50–400 KB en la práctica)
+PROFILE_MEDIA_KEY_RE = re.compile(
+    r"^(?P<uid>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/profile/"
+    r"(?P<kind>avatar|banner)-(?P<name>[A-Za-z0-9_-]{1,64})\.(?P<ext>webp|png|jpe?g)$")
 SYNCED_SETTINGS = ("language", "theme", "keybinds")
 # Debe coincidir con file_size_limit del bucket (supabase/schema.sql).
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -666,6 +679,554 @@ ACCOUNT_DELETION_TEXTS = {
 for _language, _texts in ACCOUNT_DELETION_TEXTS.items():
     TEXTS.setdefault(_language, {}).update(_texts)
 
+# Textos de «Mi perfil»: claves nuevas (foto y portada) en los 10 idiomas y las
+# existentes del perfil en los 8 idiomas que solo tenían el inglés de reserva.
+PROFILE_TEXTS = {
+    "es": {
+        "profile_logout": "Cerrar sesión",
+        "profile_add_photo": "Añadir foto",
+        "profile_change_photo": "Cambiar foto",
+        "profile_remove_photo": "Quitar foto",
+        "profile_add_banner": "Añadir portada",
+        "profile_change_banner": "Cambiar portada",
+        "profile_remove_banner": "Quitar portada",
+        "profile_editor_photo_title": "Foto de perfil",
+        "profile_editor_banner_title": "Portada del perfil",
+        "profile_editor_hint": "Arrastra la imagen para encuadrarla. Usa la rueda del ratón o el control deslizante para acercarla.",
+        "profile_editor_zoom": "Zoom",
+        "profile_editor_preview": "Vista previa",
+        "profile_editor_other": "Elegir otra imagen",
+        "profile_save": "Guardar",
+        "profile_cancel": "Cancelar",
+        "profile_saving": "Guardando…",
+        "profile_choose_image": "Elegir imagen",
+        "profile_image_files": "Imágenes",
+        "profile_all_files": "Todos los archivos",
+        "profile_remove_photo_confirm": "¿Quitar tu foto de perfil? Volverás a ver tus iniciales.",
+        "profile_remove_banner_confirm": "¿Quitar la portada de tu perfil?",
+        "profile_err_format": "Formato no admitido. Usa una imagen PNG, JPG, WebP, GIF o BMP.",
+        "profile_err_too_big": "El archivo es demasiado grande (máximo {mb} MB).",
+        "profile_err_too_small": "La imagen es demasiado pequeña (mínimo {w} × {h} píxeles).",
+        "profile_err_too_many_pixels": "La imagen tiene demasiados píxeles (máximo {mp} megapíxeles).",
+        "profile_err_unreadable": "No se pudo abrir la imagen. Puede que el archivo esté dañado.",
+        "profile_err_save": "No se pudo guardar el cambio. Tu perfil no se ha modificado.",
+        "profile_err_unsupported": "El servidor de AVILON todavía no admite fotos ni portadas de perfil.",
+    },
+    "en": {
+        "profile_logout": "Log out",
+        "profile_add_photo": "Add photo",
+        "profile_change_photo": "Change photo",
+        "profile_remove_photo": "Remove photo",
+        "profile_add_banner": "Add banner",
+        "profile_change_banner": "Change banner",
+        "profile_remove_banner": "Remove banner",
+        "profile_editor_photo_title": "Profile photo",
+        "profile_editor_banner_title": "Profile banner",
+        "profile_editor_hint": "Drag the image to frame it. Use the mouse wheel or the slider to zoom in.",
+        "profile_editor_zoom": "Zoom",
+        "profile_editor_preview": "Preview",
+        "profile_editor_other": "Choose another image",
+        "profile_save": "Save",
+        "profile_cancel": "Cancel",
+        "profile_saving": "Saving…",
+        "profile_choose_image": "Choose image",
+        "profile_image_files": "Images",
+        "profile_all_files": "All files",
+        "profile_remove_photo_confirm": "Remove your profile photo? Your initials will be shown again.",
+        "profile_remove_banner_confirm": "Remove your profile banner?",
+        "profile_err_format": "Unsupported format. Use a PNG, JPG, WebP, GIF or BMP image.",
+        "profile_err_too_big": "The file is too large ({mb} MB maximum).",
+        "profile_err_too_small": "The image is too small (at least {w} × {h} pixels).",
+        "profile_err_too_many_pixels": "The image has too many pixels ({mp} megapixels maximum).",
+        "profile_err_unreadable": "The image could not be opened. The file may be damaged.",
+        "profile_err_save": "The change could not be saved. Your profile has not been modified.",
+        "profile_err_unsupported": "The AVILON server does not support profile photos and banners yet.",
+    },
+    "fr": {
+        "profile_tooltip": "Mon profil",
+        "profile_title": "Mon profil",
+        "profile_account_section": "Informations du compte",
+        "profile_library_section": "Bibliothèque",
+        "profile_actions_section": "Actions",
+        "profile_username": "Nom d'utilisateur",
+        "profile_email": "Adresse e-mail",
+        "profile_verification": "Vérification de l'e-mail",
+        "profile_verified": "Vérifiée",
+        "profile_unverified": "En attente de vérification",
+        "profile_checking": "Vérification…",
+        "profile_unavailable": "Non disponible",
+        "profile_created": "Compte créé",
+        "profile_session_type": "Type de session",
+        "profile_session_account": "Compte AVILON connecté",
+        "profile_badge_account": "Compte AVILON",
+        "profile_guest_title": "Mode sans compte",
+        "profile_guest_subtitle": "Ta bibliothèque est enregistrée uniquement sur cet ordinateur.",
+        "profile_badge_guest": "Mode local",
+        "profile_session_guest": "Local, sans compte",
+        "profile_account_label": "Compte AVILON",
+        "profile_no_account": "Tu n'es pas connecté",
+        "profile_storage": "Stockage",
+        "profile_storage_local": "Uniquement sur cet ordinateur",
+        "profile_storage_cloud": "Cet ordinateur et ton compte",
+        "profile_games": "Jeux",
+        "profile_favorites": "Favoris",
+        "profile_login": "Se connecter ou créer un compte",
+        "profile_login_hint": "Avec un compte AVILON, tes jeux se synchronisent entre tes ordinateurs. La bibliothèque de ce mode n'est pas modifiée.",
+        "profile_logout_hint": "En te déconnectant, tes jeux restent enregistrés sur cet ordinateur et tu reviendras à l'écran de connexion.",
+        "profile_logout": "Se déconnecter",
+        "profile_add_photo": "Ajouter une photo",
+        "profile_change_photo": "Changer la photo",
+        "profile_remove_photo": "Retirer la photo",
+        "profile_add_banner": "Ajouter une bannière",
+        "profile_change_banner": "Changer la bannière",
+        "profile_remove_banner": "Retirer la bannière",
+        "profile_editor_photo_title": "Photo de profil",
+        "profile_editor_banner_title": "Bannière du profil",
+        "profile_editor_hint": "Fais glisser l'image pour la cadrer. Utilise la molette de la souris ou le curseur pour zoomer.",
+        "profile_editor_zoom": "Zoom",
+        "profile_editor_preview": "Aperçu",
+        "profile_editor_other": "Choisir une autre image",
+        "profile_save": "Enregistrer",
+        "profile_cancel": "Annuler",
+        "profile_saving": "Enregistrement…",
+        "profile_choose_image": "Choisir une image",
+        "profile_image_files": "Images",
+        "profile_all_files": "Tous les fichiers",
+        "profile_remove_photo_confirm": "Retirer ta photo de profil ? Tes initiales s'afficheront de nouveau.",
+        "profile_remove_banner_confirm": "Retirer la bannière de ton profil ?",
+        "profile_err_format": "Format non pris en charge. Utilise une image PNG, JPG, WebP, GIF ou BMP.",
+        "profile_err_too_big": "Le fichier est trop volumineux ({mb} Mo maximum).",
+        "profile_err_too_small": "L'image est trop petite (au moins {w} × {h} pixels).",
+        "profile_err_too_many_pixels": "L'image contient trop de pixels ({mp} mégapixels maximum).",
+        "profile_err_unreadable": "Impossible d'ouvrir l'image. Le fichier est peut-être endommagé.",
+        "profile_err_save": "La modification n'a pas pu être enregistrée. Ton profil n'a pas changé.",
+        "profile_err_unsupported": "Le serveur AVILON ne prend pas encore en charge les photos et bannières de profil.",
+    },
+    "de": {
+        "profile_tooltip": "Mein Profil",
+        "profile_title": "Mein Profil",
+        "profile_account_section": "Kontoinformationen",
+        "profile_library_section": "Bibliothek",
+        "profile_actions_section": "Aktionen",
+        "profile_username": "Benutzername",
+        "profile_email": "E-Mail-Adresse",
+        "profile_verification": "E-Mail-Bestätigung",
+        "profile_verified": "Bestätigt",
+        "profile_unverified": "Bestätigung ausstehend",
+        "profile_checking": "Wird geprüft…",
+        "profile_unavailable": "Nicht verfügbar",
+        "profile_created": "Konto erstellt",
+        "profile_session_type": "Sitzungstyp",
+        "profile_session_account": "AVILON-Konto verbunden",
+        "profile_badge_account": "AVILON-Konto",
+        "profile_guest_title": "Ohne Konto",
+        "profile_guest_subtitle": "Deine Bibliothek wird nur auf diesem Computer gespeichert.",
+        "profile_badge_guest": "Lokaler Modus",
+        "profile_session_guest": "Lokal, ohne Konto",
+        "profile_account_label": "AVILON-Konto",
+        "profile_no_account": "Du bist nicht angemeldet",
+        "profile_storage": "Speicherort",
+        "profile_storage_local": "Nur auf diesem Computer",
+        "profile_storage_cloud": "Dieser Computer und dein Konto",
+        "profile_games": "Spiele",
+        "profile_favorites": "Favoriten",
+        "profile_login": "Anmelden oder Konto erstellen",
+        "profile_login_hint": "Mit einem AVILON-Konto werden deine Spiele zwischen deinen Computern synchronisiert. Die Bibliothek dieses Modus wird nicht verändert.",
+        "profile_logout_hint": "Nach dem Abmelden bleiben deine Spiele auf diesem Computer gespeichert und du kehrst zum Anmeldebildschirm zurück.",
+        "profile_logout": "Abmelden",
+        "profile_add_photo": "Foto hinzufügen",
+        "profile_change_photo": "Foto ändern",
+        "profile_remove_photo": "Foto entfernen",
+        "profile_add_banner": "Banner hinzufügen",
+        "profile_change_banner": "Banner ändern",
+        "profile_remove_banner": "Banner entfernen",
+        "profile_editor_photo_title": "Profilfoto",
+        "profile_editor_banner_title": "Profilbanner",
+        "profile_editor_hint": "Ziehe das Bild, um den Ausschnitt festzulegen. Mit dem Mausrad oder dem Schieberegler vergrößerst du es.",
+        "profile_editor_zoom": "Zoom",
+        "profile_editor_preview": "Vorschau",
+        "profile_editor_other": "Anderes Bild wählen",
+        "profile_save": "Speichern",
+        "profile_cancel": "Abbrechen",
+        "profile_saving": "Wird gespeichert…",
+        "profile_choose_image": "Bild auswählen",
+        "profile_image_files": "Bilder",
+        "profile_all_files": "Alle Dateien",
+        "profile_remove_photo_confirm": "Profilfoto entfernen? Dann werden wieder deine Initialen angezeigt.",
+        "profile_remove_banner_confirm": "Profilbanner entfernen?",
+        "profile_err_format": "Format nicht unterstützt. Verwende ein PNG-, JPG-, WebP-, GIF- oder BMP-Bild.",
+        "profile_err_too_big": "Die Datei ist zu groß (höchstens {mb} MB).",
+        "profile_err_too_small": "Das Bild ist zu klein (mindestens {w} × {h} Pixel).",
+        "profile_err_too_many_pixels": "Das Bild hat zu viele Pixel (höchstens {mp} Megapixel).",
+        "profile_err_unreadable": "Das Bild konnte nicht geöffnet werden. Die Datei ist möglicherweise beschädigt.",
+        "profile_err_save": "Die Änderung konnte nicht gespeichert werden. Dein Profil wurde nicht verändert.",
+        "profile_err_unsupported": "Der AVILON-Server unterstützt noch keine Profilfotos und -banner.",
+    },
+    "it": {
+        "profile_tooltip": "Il mio profilo",
+        "profile_title": "Il mio profilo",
+        "profile_account_section": "Informazioni account",
+        "profile_library_section": "Libreria",
+        "profile_actions_section": "Azioni",
+        "profile_username": "Nome utente",
+        "profile_email": "Email",
+        "profile_verification": "Verifica email",
+        "profile_verified": "Verificata",
+        "profile_unverified": "In attesa di verifica",
+        "profile_checking": "Verifica in corso…",
+        "profile_unavailable": "Non disponibile",
+        "profile_created": "Account creato",
+        "profile_session_type": "Tipo di sessione",
+        "profile_session_account": "Account AVILON connesso",
+        "profile_badge_account": "Account AVILON",
+        "profile_guest_title": "Senza account",
+        "profile_guest_subtitle": "La tua libreria è salvata solo su questo computer.",
+        "profile_badge_guest": "Modalità locale",
+        "profile_session_guest": "Locale, senza account",
+        "profile_account_label": "Account AVILON",
+        "profile_no_account": "Non hai effettuato l'accesso",
+        "profile_storage": "Archiviazione",
+        "profile_storage_local": "Solo su questo computer",
+        "profile_storage_cloud": "Questo computer e il tuo account",
+        "profile_games": "Giochi",
+        "profile_favorites": "Preferiti",
+        "profile_login": "Accedi o crea un account",
+        "profile_login_hint": "Con un account AVILON i tuoi giochi si sincronizzano tra i tuoi computer. La libreria di questa modalità non viene modificata.",
+        "profile_logout_hint": "Uscendo, i tuoi giochi restano salvati su questo computer e tornerai alla schermata di accesso.",
+        "profile_logout": "Esci",
+        "profile_add_photo": "Aggiungi foto",
+        "profile_change_photo": "Cambia foto",
+        "profile_remove_photo": "Rimuovi foto",
+        "profile_add_banner": "Aggiungi copertina",
+        "profile_change_banner": "Cambia copertina",
+        "profile_remove_banner": "Rimuovi copertina",
+        "profile_editor_photo_title": "Foto del profilo",
+        "profile_editor_banner_title": "Copertina del profilo",
+        "profile_editor_hint": "Trascina l'immagine per inquadrarla. Usa la rotella del mouse o il cursore per ingrandirla.",
+        "profile_editor_zoom": "Zoom",
+        "profile_editor_preview": "Anteprima",
+        "profile_editor_other": "Scegli un'altra immagine",
+        "profile_save": "Salva",
+        "profile_cancel": "Annulla",
+        "profile_saving": "Salvataggio…",
+        "profile_choose_image": "Scegli immagine",
+        "profile_image_files": "Immagini",
+        "profile_all_files": "Tutti i file",
+        "profile_remove_photo_confirm": "Rimuovere la foto del profilo? Verranno mostrate di nuovo le tue iniziali.",
+        "profile_remove_banner_confirm": "Rimuovere la copertina del profilo?",
+        "profile_err_format": "Formato non supportato. Usa un'immagine PNG, JPG, WebP, GIF o BMP.",
+        "profile_err_too_big": "Il file è troppo grande (massimo {mb} MB).",
+        "profile_err_too_small": "L'immagine è troppo piccola (almeno {w} × {h} pixel).",
+        "profile_err_too_many_pixels": "L'immagine ha troppi pixel (massimo {mp} megapixel).",
+        "profile_err_unreadable": "Impossibile aprire l'immagine. Il file potrebbe essere danneggiato.",
+        "profile_err_save": "Impossibile salvare la modifica. Il tuo profilo non è cambiato.",
+        "profile_err_unsupported": "Il server AVILON non supporta ancora foto e copertine del profilo.",
+    },
+    "pt": {
+        "profile_tooltip": "Meu perfil",
+        "profile_title": "Meu perfil",
+        "profile_account_section": "Informações da conta",
+        "profile_library_section": "Biblioteca",
+        "profile_actions_section": "Ações",
+        "profile_username": "Nome de usuário",
+        "profile_email": "E-mail",
+        "profile_verification": "Verificação do e-mail",
+        "profile_verified": "Verificado",
+        "profile_unverified": "Verificação pendente",
+        "profile_checking": "Verificando…",
+        "profile_unavailable": "Não disponível",
+        "profile_created": "Conta criada",
+        "profile_session_type": "Tipo de sessão",
+        "profile_session_account": "Conta AVILON conectada",
+        "profile_badge_account": "Conta AVILON",
+        "profile_guest_title": "Sem conta",
+        "profile_guest_subtitle": "Sua biblioteca é salva apenas neste computador.",
+        "profile_badge_guest": "Modo local",
+        "profile_session_guest": "Local, sem conta",
+        "profile_account_label": "Conta AVILON",
+        "profile_no_account": "Você não iniciou sessão",
+        "profile_storage": "Armazenamento",
+        "profile_storage_local": "Apenas neste computador",
+        "profile_storage_cloud": "Este computador e sua conta",
+        "profile_games": "Jogos",
+        "profile_favorites": "Favoritos",
+        "profile_login": "Entrar ou criar conta",
+        "profile_login_hint": "Com uma conta AVILON, seus jogos são sincronizados entre seus computadores. A biblioteca deste modo não é alterada.",
+        "profile_logout_hint": "Ao sair, seus jogos continuam salvos neste computador e você voltará à tela de login.",
+        "profile_logout": "Sair",
+        "profile_add_photo": "Adicionar foto",
+        "profile_change_photo": "Alterar foto",
+        "profile_remove_photo": "Remover foto",
+        "profile_add_banner": "Adicionar capa",
+        "profile_change_banner": "Alterar capa",
+        "profile_remove_banner": "Remover capa",
+        "profile_editor_photo_title": "Foto do perfil",
+        "profile_editor_banner_title": "Capa do perfil",
+        "profile_editor_hint": "Arraste a imagem para enquadrá-la. Use a roda do mouse ou o controle deslizante para aproximar.",
+        "profile_editor_zoom": "Zoom",
+        "profile_editor_preview": "Pré-visualização",
+        "profile_editor_other": "Escolher outra imagem",
+        "profile_save": "Salvar",
+        "profile_cancel": "Cancelar",
+        "profile_saving": "Salvando…",
+        "profile_choose_image": "Escolher imagem",
+        "profile_image_files": "Imagens",
+        "profile_all_files": "Todos os arquivos",
+        "profile_remove_photo_confirm": "Remover sua foto de perfil? Suas iniciais voltarão a aparecer.",
+        "profile_remove_banner_confirm": "Remover a capa do seu perfil?",
+        "profile_err_format": "Formato não suportado. Use uma imagem PNG, JPG, WebP, GIF ou BMP.",
+        "profile_err_too_big": "O arquivo é grande demais (máximo de {mb} MB).",
+        "profile_err_too_small": "A imagem é pequena demais (mínimo de {w} × {h} pixels).",
+        "profile_err_too_many_pixels": "A imagem tem pixels demais (máximo de {mp} megapixels).",
+        "profile_err_unreadable": "Não foi possível abrir a imagem. O arquivo pode estar danificado.",
+        "profile_err_save": "Não foi possível salvar a alteração. Seu perfil não foi modificado.",
+        "profile_err_unsupported": "O servidor do AVILON ainda não suporta fotos e capas de perfil.",
+    },
+    "nl": {
+        "profile_tooltip": "Mijn profiel",
+        "profile_title": "Mijn profiel",
+        "profile_account_section": "Accountgegevens",
+        "profile_library_section": "Bibliotheek",
+        "profile_actions_section": "Acties",
+        "profile_username": "Gebruikersnaam",
+        "profile_email": "E-mailadres",
+        "profile_verification": "E-mailverificatie",
+        "profile_verified": "Geverifieerd",
+        "profile_unverified": "Wacht op verificatie",
+        "profile_checking": "Controleren…",
+        "profile_unavailable": "Niet beschikbaar",
+        "profile_created": "Account aangemaakt",
+        "profile_session_type": "Sessietype",
+        "profile_session_account": "AVILON-account verbonden",
+        "profile_badge_account": "AVILON-account",
+        "profile_guest_title": "Zonder account",
+        "profile_guest_subtitle": "Je bibliotheek wordt alleen op deze computer bewaard.",
+        "profile_badge_guest": "Lokale modus",
+        "profile_session_guest": "Lokaal, zonder account",
+        "profile_account_label": "AVILON-account",
+        "profile_no_account": "Je bent niet aangemeld",
+        "profile_storage": "Opslag",
+        "profile_storage_local": "Alleen op deze computer",
+        "profile_storage_cloud": "Deze computer en je account",
+        "profile_games": "Games",
+        "profile_favorites": "Favorieten",
+        "profile_login": "Aanmelden of account aanmaken",
+        "profile_login_hint": "Met een AVILON-account worden je games tussen je computers gesynchroniseerd. De bibliotheek van deze modus wordt niet gewijzigd.",
+        "profile_logout_hint": "Na het afmelden blijven je games op deze computer bewaard en keer je terug naar het aanmeldscherm.",
+        "profile_logout": "Afmelden",
+        "profile_add_photo": "Foto toevoegen",
+        "profile_change_photo": "Foto wijzigen",
+        "profile_remove_photo": "Foto verwijderen",
+        "profile_add_banner": "Banner toevoegen",
+        "profile_change_banner": "Banner wijzigen",
+        "profile_remove_banner": "Banner verwijderen",
+        "profile_editor_photo_title": "Profielfoto",
+        "profile_editor_banner_title": "Profielbanner",
+        "profile_editor_hint": "Sleep de afbeelding om de uitsnede te kiezen. Gebruik het muiswiel of de schuifregelaar om in te zoomen.",
+        "profile_editor_zoom": "Zoom",
+        "profile_editor_preview": "Voorbeeld",
+        "profile_editor_other": "Andere afbeelding kiezen",
+        "profile_save": "Opslaan",
+        "profile_cancel": "Annuleren",
+        "profile_saving": "Opslaan…",
+        "profile_choose_image": "Afbeelding kiezen",
+        "profile_image_files": "Afbeeldingen",
+        "profile_all_files": "Alle bestanden",
+        "profile_remove_photo_confirm": "Profielfoto verwijderen? Dan worden je initialen weer getoond.",
+        "profile_remove_banner_confirm": "Profielbanner verwijderen?",
+        "profile_err_format": "Formaat niet ondersteund. Gebruik een PNG-, JPG-, WebP-, GIF- of BMP-afbeelding.",
+        "profile_err_too_big": "Het bestand is te groot (maximaal {mb} MB).",
+        "profile_err_too_small": "De afbeelding is te klein (minimaal {w} × {h} pixels).",
+        "profile_err_too_many_pixels": "De afbeelding heeft te veel pixels (maximaal {mp} megapixel).",
+        "profile_err_unreadable": "De afbeelding kon niet worden geopend. Het bestand is mogelijk beschadigd.",
+        "profile_err_save": "De wijziging kon niet worden opgeslagen. Je profiel is niet gewijzigd.",
+        "profile_err_unsupported": "De AVILON-server ondersteunt nog geen profielfoto's en -banners.",
+    },
+    "ru": {
+        "profile_tooltip": "Мой профиль",
+        "profile_title": "Мой профиль",
+        "profile_account_section": "Данные аккаунта",
+        "profile_library_section": "Библиотека",
+        "profile_actions_section": "Действия",
+        "profile_username": "Имя пользователя",
+        "profile_email": "Электронная почта",
+        "profile_verification": "Подтверждение почты",
+        "profile_verified": "Подтверждена",
+        "profile_unverified": "Ожидает подтверждения",
+        "profile_checking": "Проверка…",
+        "profile_unavailable": "Нет данных",
+        "profile_created": "Аккаунт создан",
+        "profile_session_type": "Тип сеанса",
+        "profile_session_account": "Аккаунт AVILON подключён",
+        "profile_badge_account": "Аккаунт AVILON",
+        "profile_guest_title": "Без аккаунта",
+        "profile_guest_subtitle": "Ваша библиотека хранится только на этом компьютере.",
+        "profile_badge_guest": "Локальный режим",
+        "profile_session_guest": "Локально, без аккаунта",
+        "profile_account_label": "Аккаунт AVILON",
+        "profile_no_account": "Вы не вошли в аккаунт",
+        "profile_storage": "Хранение",
+        "profile_storage_local": "Только на этом компьютере",
+        "profile_storage_cloud": "Этот компьютер и ваш аккаунт",
+        "profile_games": "Игры",
+        "profile_favorites": "Избранное",
+        "profile_login": "Войти или создать аккаунт",
+        "profile_login_hint": "С аккаунтом AVILON ваши игры синхронизируются между компьютерами. Библиотека этого режима не изменяется.",
+        "profile_logout_hint": "После выхода ваши игры останутся на этом компьютере, и вы вернётесь к экрану входа.",
+        "profile_logout": "Выйти",
+        "profile_add_photo": "Добавить фото",
+        "profile_change_photo": "Сменить фото",
+        "profile_remove_photo": "Удалить фото",
+        "profile_add_banner": "Добавить обложку",
+        "profile_change_banner": "Сменить обложку",
+        "profile_remove_banner": "Удалить обложку",
+        "profile_editor_photo_title": "Фото профиля",
+        "profile_editor_banner_title": "Обложка профиля",
+        "profile_editor_hint": "Перетащите изображение, чтобы выбрать кадр. Колесо мыши или ползунок меняют масштаб.",
+        "profile_editor_zoom": "Масштаб",
+        "profile_editor_preview": "Предпросмотр",
+        "profile_editor_other": "Выбрать другое изображение",
+        "profile_save": "Сохранить",
+        "profile_cancel": "Отмена",
+        "profile_saving": "Сохранение…",
+        "profile_choose_image": "Выбрать изображение",
+        "profile_image_files": "Изображения",
+        "profile_all_files": "Все файлы",
+        "profile_remove_photo_confirm": "Удалить фото профиля? Снова будут показаны ваши инициалы.",
+        "profile_remove_banner_confirm": "Удалить обложку профиля?",
+        "profile_err_format": "Формат не поддерживается. Используйте изображение PNG, JPG, WebP, GIF или BMP.",
+        "profile_err_too_big": "Файл слишком большой (не более {mb} МБ).",
+        "profile_err_too_small": "Изображение слишком маленькое (не менее {w} × {h} пикселей).",
+        "profile_err_too_many_pixels": "В изображении слишком много пикселей (не более {mp} мегапикселей).",
+        "profile_err_unreadable": "Не удалось открыть изображение. Возможно, файл повреждён.",
+        "profile_err_save": "Не удалось сохранить изменение. Профиль не изменён.",
+        "profile_err_unsupported": "Сервер AVILON пока не поддерживает фото и обложки профиля.",
+    },
+    "ja": {
+        "profile_tooltip": "マイプロフィール",
+        "profile_title": "マイプロフィール",
+        "profile_account_section": "アカウント情報",
+        "profile_library_section": "ライブラリ",
+        "profile_actions_section": "操作",
+        "profile_username": "ユーザー名",
+        "profile_email": "メールアドレス",
+        "profile_verification": "メールの確認",
+        "profile_verified": "確認済み",
+        "profile_unverified": "確認待ち",
+        "profile_checking": "確認中…",
+        "profile_unavailable": "利用できません",
+        "profile_created": "アカウント作成日",
+        "profile_session_type": "セッションの種類",
+        "profile_session_account": "AVILON アカウントに接続中",
+        "profile_badge_account": "AVILON アカウント",
+        "profile_guest_title": "アカウントなし",
+        "profile_guest_subtitle": "ライブラリはこのコンピューターにのみ保存されます。",
+        "profile_badge_guest": "ローカルモード",
+        "profile_session_guest": "ローカル（アカウントなし）",
+        "profile_account_label": "AVILON アカウント",
+        "profile_no_account": "ログインしていません",
+        "profile_storage": "保存場所",
+        "profile_storage_local": "このコンピューターのみ",
+        "profile_storage_cloud": "このコンピューターとアカウント",
+        "profile_games": "ゲーム",
+        "profile_favorites": "お気に入り",
+        "profile_login": "ログインまたはアカウント作成",
+        "profile_login_hint": "AVILON アカウントがあれば、ゲームがコンピューター間で同期されます。このモードのライブラリは変更されません。",
+        "profile_logout_hint": "ログアウトしても、ゲームはこのコンピューターに保存されたままで、ログイン画面に戻ります。",
+        "profile_logout": "ログアウト",
+        "profile_add_photo": "写真を追加",
+        "profile_change_photo": "写真を変更",
+        "profile_remove_photo": "写真を削除",
+        "profile_add_banner": "バナーを追加",
+        "profile_change_banner": "バナーを変更",
+        "profile_remove_banner": "バナーを削除",
+        "profile_editor_photo_title": "プロフィール写真",
+        "profile_editor_banner_title": "プロフィールバナー",
+        "profile_editor_hint": "画像をドラッグして位置を合わせます。マウスホイールまたはスライダーで拡大できます。",
+        "profile_editor_zoom": "ズーム",
+        "profile_editor_preview": "プレビュー",
+        "profile_editor_other": "別の画像を選ぶ",
+        "profile_save": "保存",
+        "profile_cancel": "キャンセル",
+        "profile_saving": "保存中…",
+        "profile_choose_image": "画像を選択",
+        "profile_image_files": "画像",
+        "profile_all_files": "すべてのファイル",
+        "profile_remove_photo_confirm": "プロフィール写真を削除しますか？イニシャルの表示に戻ります。",
+        "profile_remove_banner_confirm": "プロフィールバナーを削除しますか？",
+        "profile_err_format": "対応していない形式です。PNG、JPG、WebP、GIF、BMP の画像を使用してください。",
+        "profile_err_too_big": "ファイルが大きすぎます（最大 {mb} MB）。",
+        "profile_err_too_small": "画像が小さすぎます（{w} × {h} ピクセル以上）。",
+        "profile_err_too_many_pixels": "画像のピクセル数が多すぎます（最大 {mp} メガピクセル）。",
+        "profile_err_unreadable": "画像を開けませんでした。ファイルが破損している可能性があります。",
+        "profile_err_save": "変更を保存できませんでした。プロフィールは変更されていません。",
+        "profile_err_unsupported": "AVILON サーバーはまだプロフィール写真とバナーに対応していません。",
+    },
+    "zh": {
+        "profile_tooltip": "我的资料",
+        "profile_title": "我的资料",
+        "profile_account_section": "账户信息",
+        "profile_library_section": "游戏库",
+        "profile_actions_section": "操作",
+        "profile_username": "用户名",
+        "profile_email": "电子邮箱",
+        "profile_verification": "邮箱验证",
+        "profile_verified": "已验证",
+        "profile_unverified": "待验证",
+        "profile_checking": "正在检查…",
+        "profile_unavailable": "不可用",
+        "profile_created": "账户创建时间",
+        "profile_session_type": "会话类型",
+        "profile_session_account": "已连接 AVILON 账户",
+        "profile_badge_account": "AVILON 账户",
+        "profile_guest_title": "无账户模式",
+        "profile_guest_subtitle": "你的游戏库仅保存在这台电脑上。",
+        "profile_badge_guest": "本地模式",
+        "profile_session_guest": "本地，无账户",
+        "profile_account_label": "AVILON 账户",
+        "profile_no_account": "你尚未登录",
+        "profile_storage": "存储位置",
+        "profile_storage_local": "仅在这台电脑上",
+        "profile_storage_cloud": "这台电脑和你的账户",
+        "profile_games": "游戏",
+        "profile_favorites": "收藏",
+        "profile_login": "登录或创建账户",
+        "profile_login_hint": "使用 AVILON 账户，你的游戏会在多台电脑之间同步。此模式下的游戏库不会被修改。",
+        "profile_logout_hint": "退出登录后，你的游戏仍保存在这台电脑上，并会返回登录界面。",
+        "profile_logout": "退出登录",
+        "profile_add_photo": "添加头像",
+        "profile_change_photo": "更换头像",
+        "profile_remove_photo": "移除头像",
+        "profile_add_banner": "添加横幅",
+        "profile_change_banner": "更换横幅",
+        "profile_remove_banner": "移除横幅",
+        "profile_editor_photo_title": "头像",
+        "profile_editor_banner_title": "资料横幅",
+        "profile_editor_hint": "拖动图片调整取景，使用鼠标滚轮或滑块进行缩放。",
+        "profile_editor_zoom": "缩放",
+        "profile_editor_preview": "预览",
+        "profile_editor_other": "选择其他图片",
+        "profile_save": "保存",
+        "profile_cancel": "取消",
+        "profile_saving": "正在保存…",
+        "profile_choose_image": "选择图片",
+        "profile_image_files": "图片",
+        "profile_all_files": "所有文件",
+        "profile_remove_photo_confirm": "要移除头像吗？将重新显示你的姓名首字母。",
+        "profile_remove_banner_confirm": "要移除资料横幅吗？",
+        "profile_err_format": "不支持的格式。请使用 PNG、JPG、WebP、GIF 或 BMP 图片。",
+        "profile_err_too_big": "文件过大（最大 {mb} MB）。",
+        "profile_err_too_small": "图片太小（至少 {w} × {h} 像素）。",
+        "profile_err_too_many_pixels": "图片像素过多（最多 {mp} 百万像素）。",
+        "profile_err_unreadable": "无法打开图片，文件可能已损坏。",
+        "profile_err_save": "无法保存更改。你的资料未被修改。",
+        "profile_err_unsupported": "AVILON 服务器暂不支持头像和资料横幅。",
+    },
+}
+for _language, _texts in PROFILE_TEXTS.items():
+    TEXTS.setdefault(_language, {}).update(_texts)
+
+
 
 def cloud_text(language, key):
     table = TEXTS.get(language) or TEXTS["en"]
@@ -1166,6 +1727,25 @@ class SupabaseClient:
         return self.request("POST", f"/functions/v1/{DELETE_ACCOUNT_FUNCTION}", token=token,
                             body={"user_id": user_id, "confirm": DELETE_ACCOUNT_CONFIRM}, timeout=90)
 
+    # -- Perfil (tabla profiles) --------------------------------------------
+    def get_profile_media(self, token, user_id):
+        """Rutas de la foto y la portada del perfil (solo la fila de la cuenta)."""
+        rows = self.request(
+            "GET", f"/rest/v1/{PROFILES_TABLE}?select=id,avatar_path,banner_path,media_updated_at"
+                   f"&id=eq.{user_id}", token=token)
+        return rows[0] if isinstance(rows, list) and rows else None
+
+    def update_profile_media(self, token, user_id, fields):
+        """Cambiar avatar_path / banner_path de la fila propia; devuelve la fila resultante."""
+        rows = self.request(
+            "PATCH", f"/rest/v1/{PROFILES_TABLE}?id=eq.{user_id}"
+                     f"&select=id,avatar_path,banner_path,media_updated_at",
+            token=token, body=fields, headers={"Prefer": "return=representation"})
+        if not isinstance(rows, list) or not rows:
+            # RLS filtra la fila (no es de esta cuenta) o la fila no existe.
+            raise CloudError("profile_not_found", "profile row not updated", 404)
+        return rows[0]
+
     # -- Storage -----------------------------------------------------------
     @staticmethod
     def _object_path(key):
@@ -1376,6 +1956,279 @@ class CloudService:
             on_done(self.profile(), error)
 
         self.run_async(fetch, done)
+        return True
+
+    # -- Foto y portada del perfil -------------------------------------------
+    # La nube es la fuente de verdad: la fila de profiles guarda la ruta de
+    # cada imagen y Storage el fichero.  En el equipo se guarda una copia en
+    # accounts/<uuid>/profile/ (para verla sin conexión) y la última fila
+    # conocida en cloud/profile_<uuid>.json.  Al eliminar la cuenta, ambas se
+    # borran con el resto de datos locales de esa cuenta.
+    def _profile_media_dir(self, user_id):
+        if not valid_account_id(user_id):
+            raise ValueError("identificador de cuenta no válido")
+        return os.path.join(self.data_dir, ACCOUNTS_DIR, user_id.lower(), PROFILE_MEDIA_FOLDER)
+
+    def _profile_media_file(self, user_id):
+        return os.path.join(self.data_dir, "cloud", f"profile_{user_id.lower()}.json")
+
+    @staticmethod
+    def valid_profile_media_key(key, user_id, kind):
+        """Solo se aceptan rutas de la carpeta de ESTA cuenta y del tipo indicado."""
+        match = PROFILE_MEDIA_KEY_RE.match(key or "")
+        return bool(match and match["uid"] == str(user_id).lower() and match["kind"] == kind)
+
+    def profile_media_key(self, user_id, kind, data, extension):
+        """Nombre por contenido: la misma imagen siempre tiene la misma ruta (sin duplicados)."""
+        digest = hashlib.sha256(data).hexdigest()[:24]
+        return f"{user_id.lower()}/{PROFILE_MEDIA_FOLDER}/{kind}-{digest}{extension}"
+
+    def profile_media(self, user_id=None):
+        """Estado local de las imágenes del perfil de la cuenta (sin red).
+
+        ``{"avatar": ruta local o None, "banner": ..., "avatar_path": clave en la
+        nube o None, "banner_path": ..., "supported": bool|None, "updated_at": ...}``.
+        ``supported`` es False si el servidor todavía no tiene la migración 003.
+        """
+        user_id = (user_id or self.user_id or "").lower()
+        result = {"avatar": None, "banner": None, "avatar_path": None, "banner_path": None,
+                  "supported": None, "updated_at": None}
+        if not valid_account_id(user_id):
+            return result
+        stored = _read_json(self._profile_media_file(user_id), {})
+        result["supported"] = stored.get("supported")
+        result["updated_at"] = stored.get("media_updated_at")
+        folder = self._profile_media_dir(user_id)
+        for kind in PROFILE_MEDIA_KINDS:
+            key = stored.get(f"{kind}_path")
+            if not self.valid_profile_media_key(key, user_id, kind):
+                continue
+            result[f"{kind}_path"] = key
+            local = os.path.join(folder, key.rsplit("/", 1)[1])
+            if os.path.isfile(local):
+                result[kind] = local
+        return result
+
+    def _store_profile_media(self, user_id, row, supported=True):
+        record = {"supported": supported}
+        if row:
+            for kind in PROFILE_MEDIA_KINDS:
+                key = row.get(f"{kind}_path")
+                record[f"{kind}_path"] = key if self.valid_profile_media_key(key, user_id, kind) else None
+            record["media_updated_at"] = row.get("media_updated_at")
+        _write_private_json(self._profile_media_file(user_id), record)
+
+    def _cache_profile_file(self, user_id, key, data):
+        folder = self._profile_media_dir(user_id)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, key.rsplit("/", 1)[1])
+        temporary = f"{path}.part"
+        with open(temporary, "wb") as handle:
+            handle.write(data)
+        os.replace(temporary, path)
+        return path
+
+    def _prune_profile_cache(self, user_id):
+        """Borrar del equipo las copias que ya no usa el perfil de esta cuenta."""
+        stored = _read_json(self._profile_media_file(user_id), {})
+        keep = {key.rsplit("/", 1)[1] for key in (stored.get("avatar_path"), stored.get("banner_path")) if key}
+        folder = self._profile_media_dir(user_id)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return
+        for name in names:
+            if name not in keep:
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _media_unsupported(error):
+        """El servidor aún no tiene las columnas de la migración 003."""
+        return isinstance(error, CloudError) and (
+            error.code in ("42703", "PGRST204")
+            or ("column" in error.message.lower() and ("avatar_path" in error.message or "banner_path" in error.message
+                                                       or "media_updated_at" in error.message)))
+
+    def _download_profile_files(self, user_id, row):
+        """Descargar las imágenes que falten en el equipo, cada una por separado.
+
+        Devuelve ``{tipo: motivo}`` de las que no se pudieron descargar
+        (``missing``: el fichero no existe en la nube; ``temporary``: red o
+        servidor; ``rejected``: otro rechazo).  Un fallo en una imagen no impide
+        descargar la otra.  Las rutas ajenas a la cuenta se ignoran.  La sesión
+        caducada o el cambio de cuenta sí interrumpen todo.
+        """
+        failed = {}
+        folder = self._profile_media_dir(user_id)
+        for kind in PROFILE_MEDIA_KINDS:
+            key = (row or {}).get(f"{kind}_path")
+            if not self.valid_profile_media_key(key, user_id, kind):
+                continue
+            if os.path.isfile(os.path.join(folder, key.rsplit("/", 1)[1])):
+                continue
+            if (self.user_id or "").lower() != user_id:
+                raise AccountChangedError()
+            try:
+                data = self._authed(self.client.download, key)
+                if not data or len(data) > PROFILE_MEDIA_MAX_BYTES:
+                    raise CloudError("invalid_media", "empty or oversized profile image", 422)
+                self._cache_profile_file(user_id, key, data)
+            except (AuthExpiredError, AccountChangedError, AccountMissingError):
+                raise
+            except CloudError as error:
+                if error.status == 404 or error.code in ("not_found", "NoSuchKey", "404"):
+                    reason = "missing"
+                elif is_transient_error(error) or error.code == "network":
+                    reason = "temporary"
+                else:
+                    reason = "rejected"
+                failed[kind] = reason
+                print(f"No se pudo descargar la imagen del perfil ({kind}, {reason}): "
+                      f"{error.code} {error.status or ''}".rstrip())
+            except OSError as error:
+                failed[kind] = "local"
+                print(f"No se pudo guardar la imagen del perfil ({kind}) en el equipo: {error}")
+        return failed
+
+    def _merge_failed_downloads(self, user_id, row, failed):
+        """Fila a guardar: para las imágenes que no se pudieron descargar se conserva
+        la referencia anterior (y con ella su copia local, que no se borra)."""
+        row = dict(row or {})
+        if not failed:
+            return row
+        stored = _read_json(self._profile_media_file(user_id), {})
+        folder = self._profile_media_dir(user_id)
+        for kind in failed:
+            previous = stored.get(f"{kind}_path")
+            if self.valid_profile_media_key(previous, user_id, kind) and \
+                    os.path.isfile(os.path.join(folder, previous.rsplit("/", 1)[1])):
+                row[f"{kind}_path"] = previous
+        return row
+
+    def refresh_profile_media(self, on_done):
+        """Leer de Supabase las imágenes del perfil y traer las que falten (en segundo plano).
+
+        ``on_done(media, error)`` en el hilo de Tk, con ``media`` como en
+        ``profile_media()``.  Si cambia la cuenta mientras tanto, se descarta
+        (``AccountChangedError``).  Un error de red conserva lo que ya había.
+        """
+        if not self.logged_in or not valid_account_id(self.user_id):
+            return False
+        user_id = self.user_id.lower()
+
+        def fetch():
+            try:
+                row = self._authed(self.client.get_profile_media, user_id)
+            except CloudError as error:
+                if self._media_unsupported(error):
+                    return {"supported": False}
+                raise
+            if self.user_id is None or self.user_id.lower() != user_id:
+                raise AccountChangedError()
+            failed = self._download_profile_files(user_id, row)
+            return {"supported": True, "row": row or {}, "failed": failed}
+
+        def done(result, error):
+            if (self.user_id or "").lower() != user_id:
+                on_done(None, AccountChangedError())
+                return
+            failed = {}
+            if error is None:
+                if result.get("supported"):
+                    failed = result.get("failed") or {}
+                    self._store_profile_media(user_id, self._merge_failed_downloads(user_id, result["row"], failed))
+                    self._prune_profile_cache(user_id)
+                else:
+                    stored = _read_json(self._profile_media_file(user_id), {})
+                    stored["supported"] = False
+                    _write_private_json(self._profile_media_file(user_id), stored)
+            media = self.profile_media(user_id)
+            # Solo para registro y pruebas: la interfaz no muestra estos motivos.
+            media["download_failed"] = dict(failed)
+            on_done(media, error)
+
+        self.run_async(fetch, done)
+        return True
+
+    def set_profile_image(self, kind, data, extension, on_done):
+        """Subir una imagen ya procesada y ponerla como foto o portada del perfil.
+
+        Orden seguro: 1) subir el fichero nuevo, 2) cambiar la ruta en profiles,
+        3) borrar el fichero anterior.  Si falla 1 o 2, el perfil sigue con la
+        imagen anterior (y el fichero nuevo, si se subió, se retira).  Si falla
+        3 solo queda un fichero huérfano en la carpeta de la cuenta.
+        """
+        return self._change_profile_image(kind, data, extension, on_done)
+
+    def remove_profile_image(self, kind, on_done):
+        """Quitar la foto o la portada (la ruta pasa a NULL y se borra el fichero)."""
+        return self._change_profile_image(kind, None, None, on_done)
+
+    def _change_profile_image(self, kind, data, extension, on_done):
+        if kind not in PROFILE_MEDIA_KINDS:
+            raise ValueError("tipo de imagen no válido")
+        if not self.logged_in or not valid_account_id(self.user_id):
+            return False
+        user_id = self.user_id.lower()
+        if data is not None:
+            extension = (extension or "").lower()
+            if extension not in PROFILE_MEDIA_TYPES:
+                raise ValueError("formato no admitido")
+            if not data or len(data) > PROFILE_MEDIA_MAX_BYTES:
+                raise ValueError("tamaño no admitido")
+        column = f"{kind}_path"
+
+        def job():
+            try:
+                current = self._authed(self.client.get_profile_media, user_id) or {}
+            except CloudError as error:
+                if self._media_unsupported(error):
+                    raise CloudError("profile_media_unsupported", error.message, error.status)
+                raise
+            previous = current.get(column)
+            new_key = None
+            if data is not None:
+                new_key = self.profile_media_key(user_id, kind, data, extension)
+                if new_key != previous:
+                    self._authed(self.client.upload, new_key, data, PROFILE_MEDIA_TYPES[extension])
+            if (self.user_id or "").lower() != user_id:
+                raise AccountChangedError()
+            if new_key == previous:
+                row = current          # la misma imagen: nada que cambiar
+            else:
+                try:
+                    row = self._authed(self.client.update_profile_media, user_id, {column: new_key})
+                except CloudError as error:
+                    if new_key and new_key != previous:
+                        try:   # no dejar el fichero nuevo huérfano
+                            self._authed(self.client.remove_objects, [new_key])
+                        except CloudError:
+                            pass
+                    if self._media_unsupported(error):
+                        raise CloudError("profile_media_unsupported", error.message, error.status)
+                    raise
+            if previous and previous != new_key and self.valid_profile_media_key(previous, user_id, kind):
+                try:
+                    self._authed(self.client.remove_objects, [previous])
+                except CloudError as error:
+                    print(f"No se pudo borrar la imagen anterior del perfil: {error}")
+            if new_key:
+                self._cache_profile_file(user_id, new_key, data)
+            return row
+
+        def done(row, error):
+            if (self.user_id or "").lower() != user_id:
+                on_done(None, AccountChangedError())
+                return
+            if error is None:
+                self._store_profile_media(user_id, row)
+                self._prune_profile_cache(user_id)
+            on_done(self.profile_media(user_id), error)
+
+        self.run_async(job, done)
         return True
 
     def _access_token(self, force_refresh=False):
